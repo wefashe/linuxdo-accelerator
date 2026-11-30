@@ -167,14 +167,27 @@ Windows 下 wildcard 绑定会阻止本工具绑定 `127.211.73.84:443`，表现
 
 | 机制 | 作用 | 实测效果 |
 | --- | --- | --- |
-| HTTP/2 多路复用 | 多个并发请求跑在同一条已握手连接的不同 stream 上 | 6 并发：1016ms → **513ms** |
-| 单飞建连 | 并发时只有一个线程去握手，其余等它完成（而不是各自握手） | 并发时新建连接数 5 → **0** |
+| **本地 HTTP/2 服务端** | 浏览器用一条连接并发所有资源，绕开 h1「同域最多 6 连接」的排队 | 6 并发一条连接 498ms |
+| 上游 HTTP/2 多路复用 | 多个请求跑在同一条已握手连接的不同 stream 上 | 6 并发：1016ms → **513ms** |
+| 单飞建连 | 并发时只有一个线程去握手，其余等它完成 | 并发时新建连接数 5 → **0** |
 | 启动预热 | 监听后立即在后台完成解析 + 握手 | 首个请求：2247ms → **295ms** |
 | 基础 SSLContext 缓存 | `load_default_certs()` 读系统证书库要 15ms，只做一次 | 省 15ms/连接 |
 | 响应体 list + join | 500KB 页面被切成 ~30 帧，避免 `bytes +=` 的 O(n²) 拷贝 | 大页面更快 |
 
+**两端都是 h2**：
+
+```
+浏览器 ──HTTP/2──▶ 本地代理 ──HTTP/2 多路复用──▶ Cloudflare
+        一条连接并发               一条连接并发
+```
+
+浏览器对同域名最多开 6 条 h1 连接，一个页面 100 个资源就要排 17 轮，
+每轮等一次到 CF 的往返（~200ms），光排队就 3 秒多。本地支持 h2 后
+这一段排队基本消失。老客户端不支持 h2 时会自动退回 http/1.1。
+
 并发模型：每条上游连接一个读线程负责 `recv` 并分发事件，每个请求等自己的 `Event`；
 共享的 h2 状态用锁保护，socket 写单独串行化（否则两个线程的 `sendall` 会交错、破坏帧边界）。
+本地 h2 服务端同理：一个读线程收帧、线程池转发、发送时遇流控窗口不足则释放锁等待 WINDOW_UPDATE。
 
 ## 目录结构
 
@@ -215,23 +228,88 @@ linuxdo-accelerator/
 | `transport.py` | utls(BoringSSL) 带 ECH 建连 + HTTP/2 多路复用会话池 |
 | `ca.py` | 本地根 CA、域名证书签发、系统信任库安装/卸载 |
 | `hosts.py` | hosts 写入与还原 |
-| `proxy.py` | 本地 TLS 终结代理 |
+| `proxy.py` | 本地 TLS 终结代理（h2 与 h1 双栈，按 ALPN 分流） |
 | `toggle.py` | 双击开/关、单实例控制端口、一键还原 |
 | `elevate.py` | UAC 提权自我重启 |
 | `notice.py` | 提示弹窗 + 按需创建控制台（windowed 下 AllocConsole） |
 | `cli.py` | 命令行入口 |
 | `main.py` | 程序入口（无参数 = 开关） |
 
+## 两类加速原理
+
+本工具同时支持两种完全不同的情况：
+
+### ① Cloudflare + ECH：加密隧道（linux.do）
+
+linux.do 在 Cloudflare 上且开启了 ECH，所以能走「伪装 SNI」的加密通道。
+这是唯一能对抗 **SNI 阻断** 的方式。
+
+### ② 仅 DNS 污染：真实 IP 直连（GitHub 系）
+
+实测发现 GitHub 系域名（`github.com`、`avatars/objects/user-images.githubusercontent.com`、
+`githubassets.com`）**都没有 ECH**，但它们大多**只被 DNS 污染，SNI 没被封**。
+
+所以对它们只需要：用 DoH 拿到真实 IP → 然后用明文 SNI 直连。
+不需要 ECH，也不需要任何伪装。
+
+验证方式（实测）：
+
+| 域名 | ECH | 明文 SNI 直连 | 本工具 |
+| --- | --- | --- | --- |
+| `github.com` | 无 | ✅ 能握手 | ✅ 200 |
+| `avatars.githubusercontent.com` | 无 | ✅ | ✅ 200 |
+| `objects.githubusercontent.com` | 无 | ✅ | ✅ |
+| `github.githubassets.com` | 无 | ✅ | ✅ |
+| `user-images.githubusercontent.com` | 无 | ✅ | ✅ |
+| `raw.githubusercontent.com` | 无 | ❌ RST | ✅ **走 jsDelivr 镜像** |
+
+### ③ raw 的例外：URL 重写
+
+`raw.githubusercontent.com` 没有 ECH，SNI 又被真封（所有 IP 都 RST），
+直接连无解。但 jsDelivr 代理了 GitHub 仓库文件，路径可以互相转换：
+
+```
+raw:  https://raw.githubusercontent.com/<用户>/<仓库>/<分支>/<路径>
+jsD:  https://<镜像>/gh/<用户>/<仓库>@<分支>/<路径>
+```
+
+所以代理层在转发前做了重写。实测三个镜像入口均可用：
+
+| 镜像 | IP 归属 | 实测 |
+| --- | --- | --- |
+| `testingcf.jsdelivr.net` | Cloudflare | 200（jsDelivr 面向国内用户的入口）|
+| `gcore.jsdelivr.net` | Cloudflare | 200 |
+| `fastly.jsdelivr.net` | Fastly | 200 |
+
+重写是透明的：浏览器以为自己在访问 raw，实际拿到的是镜像内容。
+
+**已知局限**：分支名如果含斜杠（如 `feature/xxx`），这里会解析错——
+raw 的 URL 本身就有歧义，无法区分「分支的一部分」和「文件路径」。
+绝大多数情况分支是 `main`/`master`/`v1.0` 这类无斜杠的名字，不受影响。
+
+### IP 解析为什么要多源合并
+
+GitHub 的 A 记录少，且不同 IP 可达性差异极大（实测 `140.82.112.3` 能通、
+`140.82.114.4` 直接超时），而私有 DoH 只返回一个。
+所以现在会合并三个来源：DoH A 记录 + HTTPS RR 的 ipv4hint + 系统 DNS 兜底。
+候选 IP 从 1 个变成 2~4 个，逐个尝试，大幅提高命中率。
+
 ## 使用前提（很重要）
 
-这个工具**不是通用梯子**，它只对同时满足三个条件的域名有效：
+这个工具**不是通用梯子**。它只能处理两类域名：
 
-1. 被运营商阻断（否则不需要）
-2. 托管在 **Cloudflare**
-3. 站点启用了 **ECH**
+1. 在 Cloudflare 上且启用了 **ECH** → 走加密隧道
+2. 只被 **DNS 污染**、SNI 未封 → 走真实 IP 直连
 
-`linux.do` 恰好三个都满足，所以本工具只接管 `linux.do`（及 `idcflare.com`）。
-`github.com`、`google.com` 这类不在 Cloudflare 上的站点它一概无效。
+现实里：
+
+| 域名 | 能否加速 | 原因 |
+| --- | --- | --- |
+| `linux.do` | ✅ | CF + ECH |
+| `github.com` / `*.githubusercontent.com` | ✅ | 仅 DNS 污染 |
+| `raw.githubusercontent.com` | ✅ | 无 ECH，改走 jsDelivr 镜像 |
+| `google.com` / `youtube.com` | ❌ | 既不在 CF，也无 ECH，且无可用镜像 |
+| 普通国内站点 | 不需要 | 本来就能访问 |
 
 另外：
 

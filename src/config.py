@@ -230,10 +230,43 @@ class Config:
     # 前提是它和目标域名共用同一把 Cloudflare 公钥（见模块顶部的解释）。
     ech_fallback_domain: str = 'jsdelivr.com'
 
+    # ── 镜像重写 ──────────────────────────────────────────
+    # raw.githubusercontent.com 是个例外：它没有 ECH，SNI 又被真封（所有 IP 都 RST），
+    # 没有任何绕过手段。但 jsDelivr 提供同样的仓库文件，且能直连：
+    #   raw:  /用户/仓库/分支/路径
+    #   jsD:  /gh/用户/仓库@分支/路径
+    # 所以代理层把它重写过去。按顺序尝试，前面的不行就用后面的。
+    # 实测三个入口均可用；testingcf 是 jsDelivr 专门给国内用户的 CF 入口。
+    raw_mirrors: list[str] = field(
+        default_factory=lambda: [
+            'testingcf.jsdelivr.net',
+            'gcore.jsdelivr.net',
+            'fastly.jsdelivr.net',
+        ]
+    )
+
     # ── 要接管哪些域名 ──────────────────────────────────────────
     # 本工具只处理这些站点，其余流量完全不碰。
-    # 用"后缀匹配"：填 linux.do 也能覆盖 www.linux.do 这类子域。
-    proxy_domains: list[str] = field(default_factory=lambda: ['linux.do', 'idcflare.com'])
+    # 用“后缀匹配”：填 linux.do 也能覆盖 www.linux.do 这类子域。
+    #
+    # 【两种加速原理共存】
+    # ① linux.do / idcflare.com：在 Cloudflare 上，有 ECH
+    #    → 走 ECH 加密隧道（伪装 SNI）
+    # ② GitHub 系：没有 ECH（托管在 Fastly），但实测**只被 DNS 污染，
+    #    SNI 没被封**，所以只需先用 DoH 拿到真实 IP，再用明文 SNI 直连。
+    #
+    # 域名用后缀匹配，所以 githubusercontent.com 一条就覆盖了
+    # avatars / objects / user-images / camo 等所有子域。
+    proxy_domains: list[str] = field(
+        default_factory=lambda: [
+            'linux.do',
+            'idcflare.com',
+            # GitHub 静态资源（linux.do 页面里大量引用）
+            'github.com',
+            'githubusercontent.com',
+            'githubassets.com',
+        ]
+    )
 
     # ── 本地监听 ────────────────────────────────────────────────
     # 为什么不监听 127.0.0.1？
@@ -351,7 +384,18 @@ def load_config(path: Path | None = None) -> Config:
 
         values[k] = v
 
-    return Config(**values)  # type: ignore[arg-type]
+    cfg = Config(**values)  # type: ignore[arg-type]
+
+    # ★ 默认接管的域名始终生效。
+    # 配置文件一旦生成就不会被默认值覆盖。如果新版本增加了要接管的域名
+    # （比如后来加的 GitHub 系列），老用户的 config.json 里没有，那些域名
+    # 就永远不会被接管，本地证书也不会包含它们（导致证书域名不符）。
+    # 这里做一次内存合并，不写回文件，保证升级后立即生效。
+    for d in defaults.proxy_domains:
+        if d not in cfg.proxy_domains:
+            cfg.proxy_domains.append(d)
+
+    return cfg
 
 
 def save_config(cfg: Config, path: Path | None = None) -> None:
@@ -452,24 +496,24 @@ class EchProvider:
         #   try 正常走完（没抛异常）→ 执行 else
         #   抛异常 → 执行 except
         # 没有这两种中的任何一种情况是"不可能"的，所以 detail 一定被赋值。
+        queried_ok = False
         try:
             log.debug('DoH 查询 %s 的 HTTPS RR', host)
             rec = doh.https_record(host, self.cfg.doh_endpoints)
+            queried_ok = True
             if rec and rec.ech:
                 self._store(host, rec.ech)
                 log.debug('取得 %s 的 ECH 配置（%dB）', host, len(rec.ech))
                 return rec.ech, host
+            detail = '目标域名没有 HTTPS 记录' if rec is None else '目标域名声明不使用 ECH'
         except (RuntimeError, OSError, ValueError) as e:
             # 只取最后一行的原因，避免把多服务器失败的长消息塞进日志
             detail = str(e).splitlines()[-1] if str(e) else type(e).__name__
             log.debug('DoH 查询 %s 失败: %s', host, e)
-        else:
-            # 查询成功但结果里没有 ech 字段
-            detail = '目标域名无 ech 记录'
 
         # ── 第 ③ 级：问备用域名（共用 CF 公钥）────────────────
         fb = self.cfg.ech_fallback_domain
-        if fb and fb != host:
+        if not queried_ok and fb and fb != host:
             log.debug('尝试共享密钥回退: %s', fb)
             try:
                 rec = doh.https_record(fb, self.cfg.doh_endpoints)

@@ -87,6 +87,10 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
     if cert_path.exists() and key_path.exists():
         return cert_path, key_path
 
+    # 首次运行（或文件被删）才会走到这里，值得提示一句：
+    # 新生成了 CA，意味着要重新往系统信任库装一次。
+    log.info('已生成新的根证书（%s）', CA_CERT)
+
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name(
         [
@@ -221,16 +225,21 @@ def is_ca_trusted(cert_dir: Path) -> bool:
 
 
 def install_ca(cert_dir: Path) -> bool:
-    '''把根 CA 装进系统信任库（需管理员）。已装则直接返回 True。'''
+    '''把根 CA 装进系统信任库（需管理员）。已装则直接返回 True。
+
+    注意：“已安装”和“本次新装”都用 INFO 输出。
+    因为这属于用户关心的状态——以前“已装就跳过”是用 DEBUG，
+    结果控制台永远看不到任何证书相关日志，用户不知道证书到底好没好。
+    '''
     cert_path, _ = ensure_ca(cert_dir)
     if is_ca_trusted(cert_dir):
-        log.debug('根 CA 已在信任库中，跳过安装')
+        log.info('根证书已就绪（已在系统「受信任的根证书」中）')
         return True
     rc, out = _run_certutil(['-addstore', '-f', 'Root', str(cert_path)])
     if rc != 0:
         log.error('安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
         return False
-    log.info('根 CA 已写入系统信任库')
+    log.info('根证书已写入系统信任库')
     return True
 
 

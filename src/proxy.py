@@ -49,12 +49,21 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import socket
 import ssl
 import threading
 import time
 
-import ca, config, instance, transport
+import h2.config
+import h2.connection
+import h2.events
+import h2.exceptions
+
+import ca
+import config
+import instance
+import transport
 
 log = logging.getLogger(__name__)
 
@@ -198,7 +207,7 @@ def _read_body(sock: ssl.SSLSocket, rest: bytes, headers: list[tuple[str, str]])
         need = int(cl)
         buf = rest
         while len(buf) < need:
-            more = sock.recv(8192)
+            more = sock.recv(RECV_SIZE)
             if not more:
                 break
             buf += more
@@ -256,6 +265,428 @@ def _human_size(n: int) -> str:
     return f'{n / (1024 * 1024):.1f} MB'
 
 
+def _rewrite_mirror(
+    host: str, path: str, cfg: config.Config, index: int = 0
+) -> tuple[str, str]:
+    '''把被封的 raw.githubusercontent.com 改写到 jsDelivr 镜像。
+
+    【为什么必须特殊处理它】
+    raw.githubusercontent.com 没有 ECH，SNI 又被真封（实测所有 IP 都 RST），
+    没有任何手段可以绕过——不处理的话它就是个必然 502。
+
+    【怎么解决】
+    jsDelivr 代理了 GitHub 仓库文件，路径能互相转换：
+      raw:  /<用户>/<仓库>/<分支>/<路径>
+      jsD:  /gh/<用户>/<仓库>@<分支>/<路径>
+    而 jsDelivr 的几个入口能直连（实测 200）。
+
+    【已知局限】
+    分支名如果含斜杠（如 feature/xxx），这里会解析错——因为 raw 的 URL
+    本身就有歧义，无法区分「分支的一部分」和「文件路径」。
+    绝大多数情况分支是 main/master/v1.0 这类无斜杠的名字，不受影响。
+    '''
+    if host != 'raw.githubusercontent.com' or not cfg.raw_mirrors:
+        return host, path
+
+    # 拆出 用户/仓库/分支/剩余路径（最多拆 4 段）
+    parts = path.lstrip('/').split('/', 3)
+    if len(parts) < 3:
+        return host, path  # 路径不完整，不重写
+
+    user, repo, branch = parts[0], parts[1], parts[2]
+    rest = parts[3] if len(parts) > 3 else ''
+    new_path = f'/gh/{user}/{repo}@{branch}/{rest}' if rest else f'/gh/{user}/{repo}@{branch}'
+
+    mirror = cfg.raw_mirrors[min(index, len(cfg.raw_mirrors) - 1)]
+    return mirror, new_path
+
+
+def _fetch_upstream(
+    host: str,
+    path: str,
+    cfg: config.Config,
+    provider: config.EchProvider,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+) -> tuple[transport.UpstreamResponse, str, bool]:
+    '''把请求转发到上游，返回 (响应, IP, ECH 是否生效)。
+
+    h1 和 h2 两条路径都调这一个函数，避免重复代码、也避免两边行为不一致。
+
+    【镜像回退】
+    raw.githubusercontent.com 被重写到 jsDelivr。配置里允许多个镜像，
+    这里会逐个尝试：第一个不行就用第二个，提高可用性。
+    其他域名只请求一次（tries=1）。
+    '''
+    is_raw = host == 'raw.githubusercontent.com'
+    tries = len(cfg.raw_mirrors) if (is_raw and cfg.raw_mirrors) else 1
+    last_err: Exception | None = None
+
+    for idx in range(tries):
+        req_host, req_path = _rewrite_mirror(host, path, cfg, idx)
+
+        ech_bytes, src = provider.get(req_host)
+        log.debug('→ %s %s Host=%s ECH=%s', method, req_path, req_host, src)
+        if ech_bytes is None:
+            # 没有 ECH 不代表连不上（GitHub 只被 DNS 污染，SNI 没封）
+            log.debug('%s 没有 ECH 配置，将尝试明文直连（%s）', req_host, src)
+
+        try:
+            return transport.request(
+                req_host,
+                req_path,
+                cfg,
+                ech_bytes,
+                method=method,
+                headers=headers,
+                body=body,
+            )
+        except (RuntimeError, OSError, ssl.SSLError) as e:
+            last_err = e
+            if idx + 1 < tries:
+                log.debug('镜像 %s 失败（%s），换下一个', req_host, type(e).__name__)
+            continue
+
+    if last_err is None:  # 理论上不会发生（tries >= 1）
+        raise RuntimeError(f'{host} 转发失败')
+    raise last_err
+
+
+# ═══════════════════════════════════════════════════════════════════
+# HTTP/2 服务端（浏览器 → 本地代理）
+# ═══════════════════════════════════════════════════════════════════
+#
+# 【为什么要支持 h2】
+# 浏览器对同一个域名最多只开 **6 条** HTTP/1.1 连接。一个页面有上百个
+# 资源时要排 17 轮，每轮都等一次到 CF 的往返（实测 ~200ms），
+# 光排队就 3 秒多。换成 h2 后浏览器用一条连接并发所有请求，几乎消除排队。
+#
+# 【并发模型】
+#   读线程（handle 所在线程）  → 收帧、组装请求、丢给线程池
+#   线程池（几个工作线程）   → 调 transport 转发、回写响应
+#   两者共享 h2 连接对象，用 state_lock 保护；socket 写用 send_lock。
+#
+# 【发送流控】
+# h2 规定发送方要等接收方给窗口（WINDOW_UPDATE）。大响应会被卡住，
+# 所以窗口不足时必须**释放锁**去等，收到 WindowUpdated 再继续。
+# 绝不能持锁等——读线程也需要那把锁，会死锁。
+
+
+class _H2ReqState:
+    '''一个来自浏览器的请求流，边收边攒。'''
+
+    __slots__ = ('headers', 'body_parts', 'size')
+
+    def __init__(self) -> None:
+        self.headers: list[tuple[str, str]] = []
+        self.body_parts: list[bytes] = []
+        self.size = 0  # 已收到的字节数，用于卡住异常大的上传
+
+
+# 单个请求体的上限。
+# 本工具主要转发 GET；带 body 的只有 Turnstile 的 POST（实测约 35KB）。
+# 给 16MB 足够宽裕，同时能防住恶意客户端用超大上传把内存吃光。
+MAX_H2_BODY = 16 * 1024 * 1024
+
+
+class _DaemonPool:
+    '''极简线程池：固定数量的 **daemon** 线程 + 任务队列。
+
+    【为什么不用 concurrent.futures.ThreadPoolExecutor】
+    它的工作线程是 **non-daemon** 的。解释器退出时会 join 这些线程，
+    而我们的任务要等上游响应（最长 60 秒）。结果就是：用户按 Ctrl+C
+    或关窗口时，如果正好有请求在飞，进程要挂到它超时才退——
+    看起来完全就像“关不掉”。
+
+    daemon 线程在解释器退出时直接被终止，不会拖住退出。
+    '''
+
+    def __init__(self, workers: int, name: str = 'h2fwd') -> None:
+        self._workers = workers
+        self._queue: queue.Queue = queue.Queue()
+        self._closed = False
+        for i in range(workers):
+            threading.Thread(target=self._run, name=f'{name}-{i}', daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            task = self._queue.get()
+            if task is None:  # 收到“下班”信号
+                return
+            fn, args = task
+            try:
+                fn(*args)
+            except Exception as e:  # noqa: BLE001
+                log.debug('线程池任务异常: %s', e)
+
+    def submit(self, fn, *args) -> None:
+        if not self._closed:
+            self._queue.put((fn, args))
+
+    def shutdown(self) -> None:
+        self._closed = True
+        # 每个 worker 放一个 None，让它们从 get() 里醒来后退出
+        for _ in range(self._workers):
+            self._queue.put(None)
+
+
+# 全局转发线程池：所有 h2 连接共用。
+#
+# 为什么不能每条连接建一个？
+# 浏览器可能同时开多条 h2 连接（linux.do + idcflare.com 两个域名、
+# 多个标签页、甚至同一域名的不同隔离上下文）。如果每条连接 32 个线程，
+# 很容易堆到上百个。用一个共享池就够：32 个 worker 服务所有连接。
+_h2_pool: _DaemonPool | None = None
+_h2_pool_lock = threading.Lock()
+
+
+def _get_h2_pool() -> _DaemonPool:
+    '''取全局转发线程池（懒加载）。'''
+    global _h2_pool
+    if _h2_pool is None:
+        with _h2_pool_lock:
+            if _h2_pool is None:
+                _h2_pool = _DaemonPool(workers=32, name='h2fwd')
+    return _h2_pool
+
+
+def _parse_h2_request(headers: list[tuple[str, str]]) -> tuple[str, str, str, dict[str, str]]:
+    '''把 h2 请求头拆成 (方法, 路径, 主机名, 普通头字典)。'''
+    method = 'GET'
+    path = '/'
+    host = ''
+    out: dict[str, str] = {}
+    for name, value in headers:
+        if name == ':method':
+            method = value
+        elif name == ':path':
+            path = value
+        elif name == ':authority' and not host:
+            host = value
+        elif name.startswith(':'):
+            continue  # 其它伪头（:scheme / :status）直接忽略
+        else:
+            out[name] = value
+    if not host:
+        host = out.get('host', '')  # 极少数客户端用 host 头
+    return method, path, host.split(':')[0].strip().lower(), out
+
+
+def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvider) -> None:
+    '''处理一条来自浏览器的 HTTP/2 连接，把每个流并行转发到上游。'''
+    conn = h2.connection.H2Connection(
+        config=h2.config.H2Configuration(client_side=False, header_encoding='utf-8')
+    )
+    state_lock = threading.Lock()    # 保护 conn 的结构性状态
+    send_lock = threading.Lock()     # 串行化 socket 写，防止帧交错
+    window_event = threading.Event()  # 任一窗口更新就唤醒等待者
+    streams: dict[int, _H2ReqState] = {}
+    closing = threading.Event()
+
+    def _flush_locked() -> None:
+        '''把累积的帧写出去（调用时须持 state_lock）。'''
+        data = conn.data_to_send()
+        if data:
+            with send_lock:
+                tls.sendall(data)
+
+    conn.initiate_connection()
+    with state_lock:
+        _flush_locked()
+
+    def _send_simple(stream_id: int, status: int, message: str) -> None:
+        '''发一个纯文本的错误响应。'''
+        body = f'{status} {message}\n'.encode()
+        with state_lock:
+            if closing.is_set():
+                return
+            try:
+                conn.send_headers(
+                    stream_id,
+                    [
+                        (':status', str(status)),
+                        ('content-type', 'text/plain; charset=utf-8'),
+                        ('content-length', str(len(body))),
+                    ],
+                    end_stream=False,
+                )
+                conn.send_data(stream_id, body, end_stream=True)
+                _flush_locked()
+            except h2.exceptions.H2Error:
+                pass
+
+    def _send_body(stream_id: int, body: bytes) -> None:
+        '''分片发送响应体，窗口不足时等 WINDOW_UPDATE。
+
+        ★ 有两个容易写错的地方：
+        ① clear() 必须在**锁内**。读线程的 set() 也在锁内，
+           两者用同一把锁才能保证「清完等待」不会把已经到来的
+           窗口更新通知漏掉——否则会白等满 30 秒。
+        ② 必须给总超时。否则客户端卡死不更新窗口时，
+           这个工作线程会被永久占用，拖垮后面的请求。
+        '''
+        pos = 0
+        total = len(body)
+        deadline = time.time() + 120  # 单个响应体的发送总时限
+        while pos < total:
+            with state_lock:
+                if closing.is_set():
+                    return
+                try:
+                    window = conn.local_flow_control_window(stream_id)
+                except h2.exceptions.H2Error:
+                    # 流已被对端关闭/重置，再取窗口会抛错
+                    return
+                if window > 0:
+                    chunk = body[pos : pos + min(window, conn.max_outbound_frame_size)]
+                    try:
+                        conn.send_data(
+                            stream_id, chunk, end_stream=(pos + len(chunk) >= total)
+                        )
+                    except h2.exceptions.H2Error:
+                        return  # 流已被对端重置，没必要继续
+                    pos += len(chunk)
+                    _flush_locked()
+                    continue
+                # 窗口用尽：在锁内清标记，然后到锁外去等
+                window_event.clear()
+
+            if time.time() > deadline:
+                log.debug('发送响应体超时 stream=%s（已发 %d/%d）', stream_id, pos, total)
+                return
+            window_event.wait(timeout=30)
+
+    def _forward(
+        stream_id: int,
+        method: str,
+        path: str,
+        host: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> None:
+        '''在池线程里转发一个请求并回写响应。'''
+        try:
+            if not host or not cfg.matches(host):
+                _send_simple(stream_id, 421, f'本代理只接管: {", ".join(cfg.proxy_domains)}')
+                return
+
+            # 转发（含：镜像重写、ECH 获取、多镜像回退）
+            t0 = time.time()
+            resp, ip, acc = _fetch_upstream(
+                host, path, cfg, provider, method, headers, body or None
+            )
+            elapsed = time.time() - t0
+            log.log(
+                logging.WARNING if resp.status >= 500 else logging.INFO,
+                '[%d] %-4s %-30s %7.2fs %10s',
+                resp.status, method, _short(path), elapsed, _human_size(len(resp.body)),
+            )
+            log.debug(
+                '    ↑ IP=%s ECH=%s 原始字节=%d Host=%s',
+                ip, '是' if acc else '否', len(resp.body), host,
+            )
+
+            out_headers = [(':status', str(resp.status))]
+            for k, v in resp.headers:
+                kl = k.lower()
+                if kl in HOP_BY_HOP or kl in ('content-length', 'transfer-encoding', 'connection'):
+                    continue
+                out_headers.append((kl, v))
+            out_headers.append(('content-length', str(len(resp.body))))
+
+            with state_lock:
+                if closing.is_set():
+                    return
+                try:
+                    conn.send_headers(stream_id, out_headers, end_stream=not resp.body)
+                except h2.exceptions.H2Error as e:
+                    log.debug('发送响应头失败 stream=%s: %s', stream_id, e)
+                    return
+                _flush_locked()
+            if resp.body:
+                _send_body(stream_id, resp.body)
+
+        except (RuntimeError, OSError, ssl.SSLError) as e:
+            log.error('[ERR] %-4s %-30s %s: %s', method, _short(path), type(e).__name__, e)
+            _send_simple(stream_id, 502, f'{type(e).__name__}: {e}')
+        except Exception as e:  # noqa: BLE001
+            log.error('处理请求时出现意外错误：%s', e)
+            log.debug('意外错误详情', exc_info=True)
+            _send_simple(stream_id, 500, '内部错误')
+
+    # ★ 用全局共享池，不是每条连接一个。
+    # 详见 _get_h2_pool 上方的说明。
+    executor = _get_h2_pool()
+
+    try:
+        while True:
+            try:
+                data = tls.recv(65535)
+            except TimeoutError:
+                # 空闲超时不是错误：h2 连接可以长时间没数据。
+                # 当成断开的话，浏览器每次都要重建连接。
+                continue
+            if not data:
+                break
+            with state_lock:
+                events = conn.receive_data(data)
+                for ev in events:
+                    if isinstance(ev, h2.events.RequestReceived):
+                        st = streams.get(ev.stream_id)
+                        if st is None:
+                            st = _H2ReqState()
+                            streams[ev.stream_id] = st
+                        for name, value in ev.headers:
+                            nm = name.decode('latin-1') if isinstance(name, bytes) else str(name)
+                            val = value.decode('latin-1') if isinstance(value, bytes) else str(value)
+                            st.headers.append((nm, val))
+                    elif isinstance(ev, h2.events.DataReceived):
+                        st = streams.get(ev.stream_id)
+                        if st is not None:
+                            st.body_parts.append(ev.data)
+                            st.size += len(ev.data)
+                            if st.size > MAX_H2_BODY:
+                                # 异常大的上传：丢弃这个流，但仍要 ack，
+                                # 否则流控窗口不释放，后面的请求会卡死。
+                                streams.pop(ev.stream_id, None)
+                                log.warning(
+                                    '请求体超过上限 %d 字节，已拒绝 stream=%s',
+                                    MAX_H2_BODY, ev.stream_id,
+                                )
+                                try:
+                                    conn.reset_stream(ev.stream_id)
+                                except h2.exceptions.H2Error:
+                                    pass
+                        try:
+                            conn.acknowledge_received_data(
+                                ev.flow_controlled_length, ev.stream_id
+                            )
+                        except h2.exceptions.H2Error:
+                            pass
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        st = streams.pop(ev.stream_id, None)
+                        if st is not None:
+                            method, path, host, hdrs = _parse_h2_request(st.headers)
+                            body = b''.join(st.body_parts)
+                            executor.submit(
+                                _forward, ev.stream_id, method, path, host, hdrs, body
+                            )
+                    elif isinstance(ev, h2.events.StreamReset):
+                        streams.pop(ev.stream_id, None)
+                    elif isinstance(ev, h2.events.WindowUpdated):
+                        window_event.set()
+                _flush_locked()
+    except (OSError, ssl.SSLError) as e:
+        log.debug('h2 连接结束: %s', e)
+    finally:
+        closing.set()
+        window_event.set()  # 唤醒还在等窗口的发送线程
+        # 注意：不要 shutdown 全局池。这条连接结束了，
+        # 但其他 h2 连接可能还在用它。
+        # 池里都是 daemon 线程，进程退出时系统会自动清理。
+
+
 def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provider: config.EchProvider) -> None:
     '''处理一个浏览器连接（在自己的线程里跑）。
 
@@ -283,8 +714,23 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         log.warning('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
         conn.close()
         return
-    log.debug('客户端已连接 %s:%s', peer[0], peer[1])
+    log.debug('客户端已连接 %s:%s (ALPN=%s)', peer[0], peer[1], tls.selected_alpn_protocol())
     tls.settimeout(cfg.read_timeout)
+
+    # 浏览器协商到 h2 就走多路复用路径；否则退回 h1（兼容老客户端）
+    if tls.selected_alpn_protocol() == 'h2':
+        try:
+            _serve_h2(tls, cfg, provider)
+        except Exception as e:  # noqa: BLE001
+            log.error('h2 连接处理异常：%s', e)
+            log.debug('h2 异常详情', exc_info=True)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+        return
+
     buf = b''
     try:
         while True:
@@ -296,25 +742,12 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 log.warning('域名 %s 不在接管列表 %s，返回 421', host or '(空)', cfg.proxy_domains)
                 _error(tls, 421, 'Misdirected Request', f'本代理只接管: {", ".join(cfg.proxy_domains)}')
                 break
-            ech_bytes, src = provider.get(host)
-            log.debug('→ %s %s Host=%s ECH=%s', req.method, req.target, host, src)
-            if ech_bytes is None:
-                # 拿不到 ECH 配置就只能发明文 SNI，一定会被墙 RST。
-                # 与其让用户看到一个莫名的 502，不如直接说明原因。
-                log.error('[ERR] %-4s %-30s 无法取得 ECH 配置：%s', req.method, _short(req.target), src)
-                _error(tls, 502, 'Bad Gateway', f'无法取得 {host} 的 ECH 配置：{src}')
-                break
             fwd = {k: v for k, v in req.headers if k.lower() not in HOP_BY_HOP and k.lower() != 'host'}
             t0 = time.time()
             try:
-                resp, ip, acc = transport.request(
-                    host,
-                    req.target,
-                    cfg,
-                    ech_bytes,
-                    method=req.method,
-                    headers=fwd,
-                    body=req.body or None,
+                # 转发（含：镜像重写、ECH 获取、多镜像回退）
+                resp, ip, acc = _fetch_upstream(
+                    host, req.target, cfg, provider, req.method, fwd, req.body or None
                 )
                 _respond(tls, resp.status, resp.reason, resp.headers, resp.body)
                 elapsed = time.time() - t0
@@ -396,7 +829,10 @@ def serve(cfg: config.Config, provider: config.EchProvider, cert_dir, on_ready=N
     chain_path.write_bytes(cert_path.read_bytes() + ca_path.read_bytes())
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=str(chain_path), keyfile=str(key_path))
-    ctx.set_alpn_protocols(['http/1.1'])
+    # ★ 优先协商 h2：浏览器用一条连接并发所有资源，
+    # 不用再受 HTTP/1.1 「同一域名最多 6 连接」的限制。
+    # 老客户端不支持 h2 时自动退回 http/1.1。
+    ctx.set_alpn_protocols(['h2', 'http/1.1'])
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -406,7 +842,9 @@ def serve(cfg: config.Config, provider: config.EchProvider, cert_dir, on_ready=N
     # 主线程会永远卡在这一行，信号投递不进来。靠超时让循环定期
     # 回到字节码层，Ctrl+C 才能在 0.5 秒内生效。
     srv.settimeout(0.5)
-    log.debug('使用证书 %s', chain_path)
+    # 证书文件名对用户是有用的：万一要手动导入到 Firefox / 其他证书库，
+    # 需要知道具体是哪个文件。路径太长，只打文件名。
+    log.info('服务器证书：%s', chain_path.name)
     log.info('接管域名：%s', ', '.join(cfg.proxy_domains))
     log.info('正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
     if on_ready:

@@ -170,26 +170,45 @@ def resolve_ips(host: str, cfg: Config) -> list[str]:
 
 
 def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
-    '''真正去解析（先 DoH，最后退到系统 DNS）。'''
-    try:
-        ips = doh.addresses(host, cfg.doh_endpoints)
-        if ips:
-            log.debug('DoH 解析 %s -> %s', host, ips)
-            return ips
-    except (RuntimeError, OSError, ValueError) as e:
-        log.debug('DoH 解析 %s 失败: %s', host, e)
+    '''多源解析：DoH A 记录 + HTTPS RR 的 ipv4hint + 系统 DNS 兜底。
 
-    # 最后退路：系统 DNS。
-    # 它很可能返回被污染的地址，但至少有东西可试——
-    # 总比直接“无法解析”让用户完全用不了。失败时日志里能看出来。
+    【为什么要合并多个来源？】
+    有些域名的 A 记录很少，而不同 IP 的可达性差异很大。
+    实测 github.com 的 140.82.112.3 能通、140.82.114.4 直接超时，
+    而私有 DoH 只返回一个——拿到哪个完全看运气。
+    多撒几个候选，让 open_tls 逐个尝试，命中可用 IP 的概率高得多。
+    '''
+    ips: list[str] = []
+
+    def _add(items) -> None:
+        for ip in items:
+            if ip not in ips:
+                ips.append(ip)
+
+    # ① DoH A 记录（最可靠，不受污染）
     try:
-        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
-        ips = [str(i[4][0]) for i in infos]
-        log.debug('回退系统 DNS 解析 %s -> %s', host, ips)
-        return ips
-    except OSError as e:
-        log.debug('系统 DNS 解析 %s 也失败: %s', host, e)
-        return []
+        _add(doh.addresses(host, cfg.doh_endpoints))
+    except (RuntimeError, OSError, ValueError) as e:
+        log.debug('DoH A 记录解析 %s 失败: %s', host, e)
+
+    # ② HTTPS RR 里的 ipv4hint（服务器主动提示的 IP，有时比 A 记录更全）
+    try:
+        rec = doh.https_record(host, cfg.doh_endpoints)
+        if rec and rec.ipv4hint:
+            _add(rec.ipv4hint)
+    except (RuntimeError, OSError, ValueError) as e:
+        log.debug('HTTPS RR 提示解析 %s 失败: %s', host, e)
+
+    # ③ 候选不够时用系统 DNS 补（可能被污染，但只是额外候选，通不了会被跳过）
+    if len(ips) < 2:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            _add([str(i[4][0]) for i in infos])
+        except OSError as e:
+            log.debug('系统 DNS 解析 %s 失败: %s', host, e)
+
+    log.debug('解析 %s -> %s', host, ips)
+    return ips
 
 
 def open_tls(
@@ -214,6 +233,11 @@ def open_tls(
     if ech_bytes:
         # 必须用返回值！见上面 docstring 的说明
         ctx = ctx.set_ech_configs(ech_bytes)
+    else:
+        # 没拿到 ECH 配置时仍然继续握手（明文 SNI）。
+        # 对 GitHub 这类「只被 DNS 污染、SNI 没被封」的站点，这样就能通；
+        # 对 linux.do 会被 RST——那就报错，由上层提示用户。
+        log.debug('无 ECH 配置，使用普通 TLS（外层 SNI 将是明文 %s）', host)
 
     last: Exception | None = None
     # 第一轮用缓存的 IP，全部失败后清缓存重新解析再试一次：
