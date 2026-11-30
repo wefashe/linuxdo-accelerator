@@ -445,13 +445,22 @@ class EchProvider:
             pass
 
     def _cached(self, host: str) -> bytes | None:
-        '''查内存缓存。命中且未过期才返回，否则返回 None。'''
+        '''查内存缓存。命中且未过期才返回，否则返回 None。
+
+        返回值有三种含义：
+          None  = 没有缓存（或已过期）→ 需要去查
+          b''   = 缓存了「这个域名确实没有 ECH」→ 不用再查
+          bytes = 真的 ECH 配置
+        '''
         item = self._cache.get(host)
         if not item:
             return None
         if time.time() > item.get('expires', 0):
             log.debug('ECH 缓存 %s 已过期', host)
             return None
+        if item.get('negative'):
+            log.debug('ECH 否定缓存命中 %s（确认无 ECH）', host)
+            return b''
         try:
             # 缓存里存的是 base64 文本，解码回原始字节
             raw = base64.b64decode(item['ech'])
@@ -460,6 +469,24 @@ class EchProvider:
         except (KeyError, TypeError, ValueError):
             # 缓存内容坏了 → 当作没有，重新去查
             return None
+
+    def _store_negative(self, host: str) -> None:
+        '''缓存「该域名确实没有 ECH」这个否定结果。
+
+        ★ 为什么必须缓存否定结果：
+          GitHub 系域名都没有 ECH，如果不缓存，每个请求都要花 ~600ms
+          去问一次 DoH 才能确认“还是没有”，一个页面几十个资源就是几十秒，
+          而且会把私有 DoH 打到限流。
+
+        否定结果的 TTL 取得短一些（最多 10 分钟）：
+        站点以后可能启用 ECH，或者之前只是 DoH 临时返回了空。
+        '''
+        self._cache[host] = {
+            'negative': True,
+            'expires': time.time() + min(self.cfg.ech_cache_ttl, 600),
+            'fetched_at': int(time.time()),
+        }
+        self._save()
 
     def _store(self, host: str, raw: bytes) -> None:
         '''把 ECH 配置写入缓存并落盘。
@@ -485,7 +512,10 @@ class EchProvider:
         # ── 第 ① 级：缓存 ──────────────────────────────────────
         if use_cache:
             hit = self._cached(host)
-            if hit:
+            if hit is not None:
+                if not hit:
+                    # b'' = 缓存了「确认无 ECH」的否定结果
+                    return None, f'{host}(缓存:无 ECH)'
                 return hit, f'{host}(缓存)'
 
         # ── 第 ② 级：直接问目标域名 ────────────────────────────
@@ -502,11 +532,15 @@ class EchProvider:
                 self._store(host, rec.ech)
                 log.debug('取得 %s 的 ECH 配置（%dB）', host, len(rec.ech))
                 return rec.ech, host
+            # ★ 查询成功但确实没有 ECH → 缓存这个否定结果。
+            # 不缓存的话，GitHub 每个请求都要重查 DoH（~600ms/次）。
+            self._store_negative(host)
             detail = '目标域名没有 HTTPS 记录' if rec is None else '目标域名声明不使用 ECH'
         except (RuntimeError, OSError, ValueError) as e:
-            # 只取最后一行的原因，避免把多服务器失败的长消息塞进日志
+            # 只取最后一行的原因，并把换行压成空格 ——
+            # 否则一条异常会在日志里散成好几行，破坏“一行一条”的结构。
             detail = str(e).splitlines()[-1] if str(e) else type(e).__name__
-            log.debug('DoH 查询 %s 失败: %s', host, e)
+            log.debug('DoH 查询 %s 失败: %s', host, ' '.join(str(e).split())[:200])
 
         # ── 第 ③ 级：问备用域名（共用 CF 公钥）────────────────
         fb = self.cfg.ech_fallback_domain

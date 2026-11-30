@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 
 import ca
@@ -31,7 +30,11 @@ log = logging.getLogger(__name__)
 def _cleanup() -> None:
     '''还原 hosts 并删除控制通道的临时文件。失败只记日志，不阻断退出。'''
     ok, msg = hosts.revert()
-    log.info('已还原 hosts（%s）', msg)
+    if ok:
+        log.info('已还原 hosts（%s）', msg)
+    else:
+        # 失败时不能也打“已还原”——那种日志会把排错带入坑里
+        log.error('还原 hosts 失败：%s', msg)
     instance.cleanup_files()
 
 
@@ -66,9 +69,13 @@ def start(cfg: config.Config) -> int:
     provider = config.EchProvider(cfg)
 
     def on_stop() -> None:
-        t = threading.Thread(target=_cleanup, args=(cfg,))
-        t.start()
-        t.join(timeout=5)
+        # 注意：_cleanup() 不带参数。以前这里写过 args=(cfg,)，
+        # 而 _cleanup 后来改成了无参，导致线程一启动就抛 TypeError，
+        # 清理被跳过，hosts 残留——旧实例被停掉后新实例就变成“关闭加速”。
+        try:
+            _cleanup()
+        except Exception as e:  # noqa: BLE001
+            log.error('停止时清理失败：%s', e)
         os._exit(0)
 
     ctrl = instance.serve_control(cfg, on_stop)

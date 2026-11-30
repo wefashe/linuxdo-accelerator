@@ -335,9 +335,8 @@ def _fetch_upstream(
 
         ech_bytes, src = provider.get(req_host)
         log.debug('→ %s %s Host=%s ECH=%s', method, req_path, req_host, src)
-        if ech_bytes is None:
-            # 没有 ECH 不代表连不上（GitHub 只被 DNS 污染，SNI 没封）
-            log.debug('%s 没有 ECH 配置，将尝试明文直连（%s）', req_host, src)
+        # 不再单独打“没有 ECH”的提示：上面 → 那行的 ECH 字段已经说明原因，
+        # 而它会在每个请求上重复一遍，把日志刷满。
 
         try:
             return transport.request(
@@ -706,7 +705,15 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
     try:
         tls = ctx.wrap_socket(conn, server_side=True)
     except (ssl.SSLError, OSError) as e:
-        log.warning('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
+        # 区分两种“握手失败”：
+        #   ① 客户端预连接后不用 / 主动断开 → EOF / Reset —— 正常现象，
+        #      浏览器每加载一个页面都会产生几条，刷 WARNING 会把日志淹没。
+        #   ② 真正的 TLS 错误（协议不匹配、证书问题）→ 应保留 WARNING。
+        msg = str(e)
+        if any(k in msg for k in ('UNEXPECTED_EOF', 'ConnectionReset', 'ConnectionAborted', 'timed out')):
+            log.debug('TLS 握手未完成（客户端 %s:%s）: %s', peer[0], peer[1], e)
+        else:
+            log.warning('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
         conn.close()
         return
     log.debug('客户端已连接 %s:%s (ALPN=%s)', peer[0], peer[1], tls.selected_alpn_protocol())
