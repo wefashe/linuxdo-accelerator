@@ -403,32 +403,20 @@ class _DaemonPool:
     '''
 
     def __init__(self, workers: int, name: str = 'h2fwd') -> None:
-        self._workers = workers
         self._queue: queue.Queue = queue.Queue()
-        self._closed = False
         for i in range(workers):
             threading.Thread(target=self._run, name=f'{name}-{i}', daemon=True).start()
 
     def _run(self) -> None:
         while True:
-            task = self._queue.get()
-            if task is None:  # 收到“下班”信号
-                return
-            fn, args = task
+            fn, args = self._queue.get()
             try:
                 fn(*args)
             except Exception as e:  # noqa: BLE001
                 log.debug('线程池任务异常: %s', e)
 
     def submit(self, fn, *args) -> None:
-        if not self._closed:
-            self._queue.put((fn, args))
-
-    def shutdown(self) -> None:
-        self._closed = True
-        # 每个 worker 放一个 None，让它们从 get() 里醒来后退出
-        for _ in range(self._workers):
-            self._queue.put(None)
+        self._queue.put((fn, args))
 
 
 # 全局转发线程池：所有 h2 连接共用。

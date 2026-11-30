@@ -113,22 +113,6 @@ def acquire() -> bool:
         return True
 
 
-def release() -> None:
-    '''主动释放锁（平时不需要，进程退出时系统自动释放）。'''
-    global _handle
-    if _handle is None or os.name != 'nt':
-        return
-    try:
-        import ctypes
-
-        ctypes.windll.kernel32.CloseHandle(_handle)
-        log.debug('已释放单实例互斥体')
-    except (AttributeError, OSError) as e:
-        log.debug('释放互斥体失败: %s', e)
-    finally:
-        _handle = None
-
-
 # ═══════════════════════════════════════════════════════════════════
 # 二、控制通道：让实例随时能被停掉
 # ═══════════════════════════════════════════════════════════════════

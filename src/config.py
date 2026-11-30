@@ -145,7 +145,6 @@ def configure_logging(verbose: bool = False, console_stream=None) -> None:
     那时就需要把日志**重新绑定**到新的控制台流上。
     所以这个函数每次都会先清空旧 handler，再按新参数重建。
     '''
-    import logging
     import logging.handlers
 
     root = logging.getLogger()
@@ -333,20 +332,12 @@ def load_config(path: Path | None = None) -> Config:
       所以这里在入口就挡住，并留下一条 warning 提示用户。
     '''
     p = path or CONFIG_PATH
-    if not p.exists():
-        cfg = Config()
-        save_config(cfg, p)
-        return cfg
-
     try:
         raw = json.loads(p.read_text('utf-8'))
-    except (json.JSONDecodeError, OSError, ValueError):
-        # 文件坏了不能让所有命令集体崩溃 → 重建默认配置
-        cfg = Config()
-        save_config(cfg, p)
-        return cfg
-
-    if not isinstance(raw, dict):
+        if not isinstance(raw, dict):
+            raise ValueError('配置内容不是 JSON 对象')
+    except (OSError, ValueError):
+        # 文件不存在 / 损坏 / 不是对象 → 全部走重建默认配置
         cfg = Config()
         save_config(cfg, p)
         return cfg

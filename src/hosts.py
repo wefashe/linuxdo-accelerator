@@ -37,6 +37,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import elevate
+
 BEGIN = '# >>> LinuxDo加速器 BEGIN >>>'
 END = '# <<< LinuxDo加速器 END <<<'
 
@@ -50,8 +52,6 @@ def hosts_path() -> Path:
 
 def is_admin() -> bool:
     '''兼容保留：实际实现统一在 elevate.is_admin()。'''
-    import elevate
-
     return elevate.is_admin()
 
 

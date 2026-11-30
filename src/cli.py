@@ -246,11 +246,13 @@ def _ensure_stdio() -> None:
     这里兜底到 devnull，避免「双击后什么也没发生就消失」——
     真正的反馈靠 notice 弹窗和日志文件。
     '''
-    import os
-
     for name in ('stdout', 'stderr'):
         if getattr(sys, name) is None:
-            setattr(sys, name, open(os.devnull, 'w', encoding='utf-8', errors='replace'))
+            try:
+                setattr(sys, name, open(os.devnull, 'w', encoding='utf-8', errors='replace'))
+            except OSError:
+                # 连 devnull 都打不开的极端情况：宁愿没有流，也不要因此闪退
+                pass
 
 
 def _run() -> int:

@@ -606,7 +606,7 @@ class _H2Session:
         with self._send_lock:
             self.tls.sendall(data)
 
-    def _shutdown_locked(self, reason: str) -> list[_Pending]:
+    def _shutdown_locked(self) -> list[_Pending]:
         '''假定已持有 _state_lock；返回需要唤醒的请求。'''
         if self._closed:
             return []
@@ -617,7 +617,7 @@ class _H2Session:
 
     def _shutdown(self, reason: str) -> None:
         with self._state_lock:
-            pending = self._shutdown_locked(reason)
+            pending = self._shutdown_locked()
         for p in pending:
             p.error = ConnectionError(f'上游连接已断开: {reason}')
             p.done.set()

@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------- 开 / 关
 
 
-def _cleanup(cfg: config.Config) -> None:
+def _cleanup() -> None:
     '''还原 hosts 并删除控制通道的临时文件。失败只记日志，不阻断退出。'''
     ok, msg = hosts.revert()
     log.info('已还原 hosts（%s）', msg)
@@ -100,7 +100,7 @@ def start(cfg: config.Config) -> int:
             notice.error(f'代理启动失败：{type(e).__name__}: {e}')
         return 1
     finally:
-        _cleanup(cfg)
+        _cleanup()
     return 0
 
 
