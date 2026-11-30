@@ -87,7 +87,10 @@ def start(cfg: config.Config) -> int:
         log.info('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
 
     try:
-        proxy.serve(cfg, provider, cert_dir, on_ready=_ready)
+        # ★ on_close=_cleanup：必须传。
+        # 点窗口 X 时系统会在 handler 返回后立即杀进程，主线程的
+        # finally 来不及执行，不传的话 hosts 会残留。
+        proxy.serve(cfg, provider, cert_dir, on_ready=_ready, on_close=_cleanup)
     except (OSError, ValueError) as e:
         winerr = getattr(e, 'winerror', None)
         if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):

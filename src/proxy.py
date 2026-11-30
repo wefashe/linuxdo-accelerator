@@ -788,7 +788,13 @@ def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
             log.debug('预热失败详情', exc_info=True)
 
 
-def serve(cfg: config.Config, provider: config.EchProvider, cert_dir, on_ready=None) -> None:
+def serve(
+    cfg: config.Config,
+    provider: config.EchProvider,
+    cert_dir,
+    on_ready=None,
+    on_close=None,
+) -> None:
     '''启动并阻塞运行本地代理（主线程就在这里循环）。
     步骤：
       1. 准备好证书（本地 CA + 服务器证书 + 完整链文件）
@@ -809,7 +815,14 @@ def serve(cfg: config.Config, provider: config.EchProvider, cert_dir, on_ready=N
 
     ③ 为什么用 SetConsoleCtrlHandler 而不是捕获 KeyboardInterrupt？
       同上。而且用户点“关闭窗口”时，Python 根本拿不到 KeyboardInterrupt，
-      只能靠捕获系统事件（CTRL_CLOSE_EVENT），否则进程被强杀、hosts 残留。
+      只能靠捕获系统事件（CTRL_CLOSE_EVENT）。
+
+    ④ ★ on_close 为什么必须在 handler 里执行，不能依赖 finally？
+      对 CTRL_CLOSE_EVENT，Windows 在 handler 返回后**立即终止进程**，
+      主线程根本来不及从 accept() 返回到 finally。
+      实测后果：点 X 关窗口后 hosts 残留，下次双击会被判定为“还开着”，
+      反而弹“加速已关闭”的提示。
+      所以清理（还原 hosts）必须在这个 handler 里同步做完。
     '''
     # 兜底单实例约束：命令行 `main.py start` 走的是这里，
     # 不经过 toggle.start，所以也得挡住第二个实例。
@@ -853,9 +866,23 @@ def serve(cfg: config.Config, provider: config.EchProvider, cert_dir, on_ready=N
     def _on_ctrl(event: int) -> bool:
         if event in (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN):
             log.info('收到停止信号（事件 %d），正在退出…', event)
+
+            # ★★ 顺序至关重要：先清理，再通知主线程退出。
+            #
+            # 如果先 srv.close()，主线程会立即从 accept() 返回、serve() 结束、
+            # 解释器开始关闭——此时 handler 所在线程可能在清理做完之前就被终止。
+            # 实测现象：日志只打出 “on_close 被调用了”，后面就没了，
+            # hosts 没还原，下次双击反而弹“加速已关闭”。
+            if on_close is not None:
+                try:
+                    on_close()
+                except Exception as e:  # noqa: BLE001
+                    log.error('关闭时清理失败：%s', e)
+
+            # 清理完成后再让主线程退出
             stopping.set()
             try:
-                srv.close()  # 打断 accept，让主线程走 finally 完成还原
+                srv.close()  # 打断 accept
             except OSError:
                 pass
             return True
