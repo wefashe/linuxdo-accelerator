@@ -27,9 +27,4 @@ from cli import main  # noqa: E402  —— 必须在 _bootstrap() 之后导入
 if __name__ == '__main__':
     raise SystemExit(main())
 
-
-# 前置：安装打包工具（只需一次）
-# uv pip install pyinstaller
-
-# 打包
-# .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --paths src --icon assets/icon.ico --version-file version_info.txt --name "LinuxDo加速器" --collect-all utls --hidden-import toggle --hidden-import instance main.py
+# .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --paths src --icon assets/icon.ico --version-file version_info.txt --name "LinuxDo加速器" --collect-all utls --hidden-import toggle --hidden-import instance --noupx --log-level WARN main.py

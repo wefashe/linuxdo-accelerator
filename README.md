@@ -65,10 +65,18 @@ uv sync
 ### 打包
 
 ```powershell
-uv pip install pyinstaller
+# 一次性：把打包工具声明为开发依赖
+# （不要用 uv tool install —— 那会把 pyinstaller 装到独立环境，
+#   而 PyInstaller 是靠它自己所在 Python 的 import 能力去找依赖的，
+#   独立环境里没有项目的 utls/h2/cryptography，打包会失败）
+uv add --dev pyinstaller
+
+# 打包
 .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed `
     --paths src --icon assets/icon.ico --version-file version_info.txt `
-    --name "LinuxDo加速器" --collect-all utls --hidden-import toggle --hidden-import instance main.py
+    --name "LinuxDo加速器" --collect-all utls `
+    --hidden-import toggle --hidden-import instance `
+    --noupx --log-level WARN main.py
 ```
 
 `--paths src` 是必需的：源码平铺在 `src/` 下（不是包），PyInstaller
@@ -76,6 +84,11 @@ uv pip install pyinstaller
 
 `--version-file` 让 exe 的「属性 → 详细信息」显示产品名，
 否则那里是空白的，右键属性看不出这是什么东西。
+
+`--noupx` 禁用 UPX 压缩。系统里若装了 UPX，PyInstaller 会默认用它压 exe，
+而压过的 exe **极易被杀软误报**——这个工具是要发给别人的，不能被拦。
+
+`--log-level WARN` 把打包输出从几百行降到几行；真出错时仍然会报。
 
 用 `--windowed` 但**不是全程无窗口**：程序自己没有窗口，只在「已提权、
 真正要跑代理」时才调用 `AllocConsole()` 弹出**一个**控制台窗口。
