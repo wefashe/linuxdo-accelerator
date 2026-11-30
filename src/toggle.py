@@ -1,0 +1,216 @@
+'''双击切换：第一次开启，第二次停止。
+
+交互模型（控制台模式）：
+- 双击 → 弹控制台窗口，实时显示日志，关闭窗口（或 Ctrl+C）即停止并还原
+- 已有实例 / hosts 有残留 → 停止（还原 hosts → 退出）
+
+停止动作交给常驻进程自己做，因为它已经是管理员，所以「关闭」不会
+再弹一次 UAC；只有「开启」需要提权。
+'''
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+
+import ca
+import config
+import elevate
+import hosts
+import instance
+import notice
+import proxy
+
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------- 开 / 关
+
+
+def _cleanup(cfg: config.Config) -> None:
+    '''还原 hosts 并删除控制通道的临时文件。失败只记日志，不阻断退出。'''
+    ok, msg = hosts.revert()
+    log.info('已还原 hosts（%s）', msg)
+    instance.cleanup_files()
+
+
+def start(cfg: config.Config) -> int:
+    '''开启加速：建控制台 → 装证书 → 改 hosts → 起代理（阻塞）。'''
+    cert_dir = config.data_dir() / 'certs'
+
+    # 到这里已经是管理员进程了，才创建控制台——避免提权前后各闪一个窗口
+    stream = notice.ensure_console()
+    if stream is not None:
+        config.configure_logging(config.is_verbose(), console_stream=stream)
+
+    # ★ 抢单实例锁。必须在动 hosts / 证书之前 ——
+    # 否则两个实例都会去改 hosts，最后互相对不清。
+    if not instance.takeover(cfg):
+        notice.error(
+            '已有另一个「LinuxDo加速器」在运行，并且无法让它退出。\n\n'
+            '请在任务管理器中结束它，或稍后重试。'
+        )
+        return 1
+
+    if not ca.install_ca(cert_dir):
+        notice.error('无法把根证书写入系统信任库。\n\n请确认已允许管理员权限后重试。')
+        return 1
+
+    ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
+    if not ok:
+        notice.error(f'无法修改 hosts 文件。\n\n{msg}')
+        return 1
+    log.info('hosts 已接管（%s）', msg)
+
+    provider = config.EchProvider(cfg)
+
+    def on_stop() -> None:
+        t = threading.Thread(target=_cleanup, args=(cfg,))
+        t.start()
+        t.join(timeout=5)
+        os._exit(0)
+
+    ctrl = instance.serve_control(cfg, on_stop)
+    if ctrl is None:
+        # 没有控制通道就无法被“下次双击”停掉，会变成一个只能靠任务管理器
+        # 结束的僵尸实例——宁可本次不启动。
+        notice.error(
+            '无法建立控制通道，已取消启动。\n\n'
+            '否则会产生一个无法正常关闭的实例。'
+        )
+        return 1
+    # 关闭控制台窗口 / Ctrl+C 由 proxy.serve 统一注册的系统事件处理，
+    # 它会打断 accept 让主线程走到下面的 finally
+    def _ready(addr: str) -> None:
+        log.info('已就绪，现在可以访问 https://linux.do')
+        log.info('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
+
+    try:
+        proxy.serve(cfg, provider, cert_dir, on_ready=_ready)
+    except (OSError, ValueError) as e:
+        winerr = getattr(e, 'winerror', None)
+        if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):
+            notice.error(
+                f'无法监听 {cfg.listen_host}:{cfg.listen_port}，端口被其他程序占用。\n\n'
+                '常见占用者：Steam++ / Watt Toolkit 等加速器。\n'
+                '请先关闭它们的「系统加速」功能后重试。'
+            )
+        else:
+            notice.error(f'代理启动失败：{type(e).__name__}: {e}')
+        return 1
+    finally:
+        _cleanup(cfg)
+    return 0
+
+
+def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> int:
+    '''关闭加速：通知常驻进程还原，必要时自己兜底还原。
+
+    quiet=True 供 uninstall 使用：那个流程会自己汇报结果，不需要中间提示。
+    '''
+    stopped = False
+    if instance.is_running(cfg):
+        stopped = instance.send_stop(cfg)
+        # 等常驻进程真正退出（它会自己还原 hosts）
+        for _ in range(50):
+            if not instance.is_running(cfg):
+                break
+            time.sleep(0.1)
+
+    if hosts.has_block():
+        # 常驻进程没能自己清理（崩溃残留），需要管理员权限兜底
+        if need_admin and not elevate.is_admin():
+            if not elevate.relaunch_as_admin(['--stop']):
+                notice.error('需要管理员权限才能还原 hosts 文件。\n\n已取消。')
+                return 1
+            return 0  # 已提权重启，本进程退出
+        ok, msg = hosts.revert()
+        log.info('兜底还原 hosts（%s）', msg)
+        if not ok:
+            notice.error(f'还原 hosts 失败。\n\n{msg}')
+            return 1
+    instance.cleanup_files()
+
+    # hosts 已还原，但实例还在跑：它仍占着 443，下次开启会报端口被占用。
+    # 不提示的话用户会以为已经彻底关了。
+    if instance.is_running(cfg) and not stopped:
+        notice.warn(
+            'hosts 已还原，但无法通知正在运行的代理进程停止（控制令牌不匹配）。\n\n'
+            '请在任务管理器中结束 linux-accel 进程，\n否则它会继续占用 443 端口。'
+        )
+        return 1
+
+    if not quiet:
+        notice.info('加速已关闭\n\nhosts 已还原，浏览恢复原样。' if stopped else '加速已关闭。')
+    return 0
+
+
+def uninstall(cfg: config.Config) -> int:
+    '''一键还原：停代理 + 撤 hosts + 卸载根证书。'''
+    # 撤 hosts 和删证书都需要管理员，否则会默默失败、用户以为已还原
+    if not elevate.is_admin():
+        if not elevate.relaunch_as_admin(['--uninstall']):
+            notice.error('一键还原需要管理员权限（修改 hosts + 删除根证书）。\n\n已取消。')
+            return 1
+        return 0  # 已提权重启，本进程退出
+
+    stop(cfg, quiet=True)
+    cert_dir = config.data_dir() / 'certs'
+    ok = ca.uninstall_ca(cert_dir)
+    if ok:
+        notice.info('已彻底还原\n\n代理已停止、hosts 已恢复、根证书已移除。')
+    else:
+        notice.error(
+        '根证书卸载失败，请手动从「受信任的根证书颁发机构」中删除 LinuxDo Accelerator Local CA。'
+    )
+    return 0 if ok else 1
+
+
+def toggle(cfg: config.Config) -> int:
+    '''双击入口：看当前状态，决定是开启还是停止。
+
+    【为什么不保存一个“开关状态”变量？】
+    因为状态文件可能和真实情况不一致：
+      - 程序崩溃了，状态文件还写着“已开启”
+      - 用户手动改了 hosts
+      - 旧版本遗留的文件
+    所以这里不信任任何记录，直接**观察真实环境**：
+      - 控制端口能连上吗？→ 有实例在跑吗
+      - hosts 里有我们的标记块吗？→ 上次是否没清理干净
+    两者任一成立，就当“当前是开着的”，于是执行关闭（顺便清理残留）。
+
+    这个设计的好处：哪怕上次是被任务管理器强杀的，
+    用户再双击一次也能自动恢复干净，不需要任何额外操作。
+    '''
+    running = instance.is_running(cfg)
+    dirty = hosts.has_block()
+    log.debug('状态检测：实例运行中=%s hosts残留=%s', running, dirty)
+
+    if running or dirty:
+        return stop(cfg, need_admin=True)
+
+    if not elevate.is_admin():
+        if not elevate.relaunch_as_admin([]):
+            notice.error('开启加速需要管理员权限（安装根证书 + 修改 hosts）。\n\n已取消。')
+            return 1
+        return 0  # 已提权重启，本进程退出
+    return start(cfg)
+
+
+def show_status(cfg: config.Config) -> int:
+    '''用弹窗展示状态——窗口模式下用户看不到控制台输出。'''
+    running = instance.is_running(cfg)
+    dirty = hosts.has_block()
+    trusted = ca.is_ca_trusted(config.data_dir() / 'certs')
+    text = '\n'.join(
+        [
+            f'代理运行中：{"是" if running else "否"}',
+            f'hosts 已接管：{"是" if dirty else "否"}',
+            f'根证书已信任：{"是" if trusted else "否"}',
+            f'监听地址：{cfg.listen_host}:{cfg.listen_port}',
+            f'日志文件：{config.log_dir() / "accelerator.log"}',
+        ]
+    )
+    notice.info(text, 'linux.do 加速器 · 状态')
+    return 0

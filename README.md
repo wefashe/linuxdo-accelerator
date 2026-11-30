@@ -1,4 +1,4 @@
-# linux-test
+# LinuxDo 加速器
 
 `linux.do` 本地加速器（Python 实现），思路对齐 [Linux.do-Accelerator](https://github.com/fjh1997/Linux.do-Accelerator)：
 
@@ -35,13 +35,84 @@ ClientHello，外层只暴露一个无害的 `public_name`。
 uv sync
 ```
 
-## 用法
+## 用法（给最终用户）
+
+打包后只有一个 `LinuxDo加速器.exe`：
+
+| 操作 | 效果 |
+| --- | --- |
+| **双击** | 先无窗口运行，UAC 后在**一个**控制台窗口里开启加速（自动装证书 + 改 hosts + 起代理） |
+| **关闭控制台窗口** | 停止并**自动还原 hosts**（与 Ctrl+C 等同） |
+| **Ctrl+C** | 停止并自动还原 |
+| **再次双击** | 若有实例在跑，通知它停止并还原；否则重新开启 |
+| `LinuxDo加速器.exe --uninstall` | 一键还原：停代理、撤 hosts、卸载根证书 |
+| `LinuxDo加速器.exe --status` | 弹窗查看当前状态 |
+
+控制台窗口里会实时打印每个请求的结果，例如：
+
+```
+[proxy] → GET /  Host=linux.do  ECH=linux.do(缓存)
+[proxy] ← 200 OK  IP=104.20.16.234 ECH接受=True 耗时=0.43s 响应=515070B
+```
+
+关于「关闭窗口」：点 X 时 Windows 不会执行程序的 `finally`，而是发
+`CTRL_CLOSE_EVENT` 后强杀进程。程序显式捕获了该事件并先还原 hosts，
+所以关窗不会把自己弄成断网。
+
+唯一无法还原的情况是在**任务管理器里强制结束进程**——那种情况下再双击一次
+或运行 `--uninstall` 即可清理。
+
+### 打包
+
+```powershell
+uv pip install pyinstaller
+.venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed `
+    --paths src --icon assets/icon.ico --version-file version_info.txt `
+    --name "LinuxDo加速器" --collect-all utls --hidden-import toggle main.py
+```
+
+`--paths src` 是必需的：源码平铺在 `src/` 下（不是包），PyInstaller
+默认只在入口文件所在目录找模块。
+
+`--version-file` 让 exe 的「属性 → 详细信息」显示产品名，
+否则那里是空白的，右键属性看不出这是什么东西。
+
+用 `--windowed` 但**不是全程无窗口**：程序自己没有窗口，只在「已提权、
+真正要跑代理」时才调用 `AllocConsole()` 弹出**一个**控制台窗口。
+这样双击时不会出现「非管理员窗口闪一下 → UAC → 又一个窗口」。
+
+产物在 `dist\LinuxDo加速器.exe`。控制台窗口是主要反馈渠道；
+完整日志另外写到 `%TEMP%\LinuxDo加速器\logs\accelerator.log`（UTF-8，单文件 2MB 自动轮转，保留 3 份）。
+
+两路日志刻意不同：
+
+**控制台**（用户看）—— 一行一个请求，只到 INFO：
+
+```
+14:23:08  接管域名：linux.do, idcflare.com
+14:23:08  正在监听：127.211.73.84:443
+14:23:08  已就绪，现在可以访问 https://linux.do
+14:23:11  [200] GET  /                        0.43s   503.0 KB
+14:23:12  [404] GET  /favicon.ico             0.21s     1.2 KB
+14:23:15  [ERR] GET  /api/foo                 RuntimeError: 上游超时
+```
+
+**文件**（排错用）—— 毫秒时间 + 模块:行号 + 线程名，含 DEBUG 细节：
+
+```
+2026-12-01 14:23:11.482 INFO  [proxy:259] (Thread-1 (handle)) [200] GET  /   0.43s  503.0 KB
+2026-12-01 14:23:11.483 DEBUG [proxy:268] (Thread-1 (handle))     ↑ IP=104.20.16.234 ECH=是 原始字节=515070 Host=linux.do
+```
+
+启动时加 `-v` 可以把控制台也降到 DEBUG 级别。
+用记事本或 VS Code 打开都正常；若用命令行 `Get-Content` 看，需加 `-Encoding utf8`。
+
+## 用法（开发/排查）
 
 ```powershell
 # 1. 生成并信任本地根 CA（会打印指纹，便于核对）
 uv run python main.py ca
-#    或尝试直接导入系统信任库
-uv run python main.py ca --install
+uv run python main.py ca --install      # 直接写入系统信任库（需管理员）
 
 # 2. 诊断 DoH / HTTPS RR / ECH
 uv run python main.py resolve linux.do
@@ -68,27 +139,120 @@ uv run python main.py status
 Windows 下 wildcard 绑定会阻止本工具绑定 `127.211.73.84:443`，表现为 `WinError 10013`。
 处理方式：关闭那个加速器的系统加速功能，或改用 `--port` 先验证链路。
 
-## 结构
+## 单实例保证
+
+这个程序**不会在后台堆积多个实例**。两道机制配合：
+
+| 机制 | 作用 |
+| --- | --- |
+| 命名互斥体（Mutex） | 内核对象，回答「现在是否已有实例」。进程退出（哪怕被强杀）立即自动释放，不会像 PID 文件那样残留 |
+| 控制端口 + 随机令牌 | 让新实例能通知旧实例优雅退出（旧实例会先还原 hosts 再走） |
+
+具体行为：
+
+| 操作 | 语义 |
+| --- | --- |
+| **双击** | 开关。已在跑 → 关闭它；没在跑 → 开启 |
+| **命令行 `start`** | 接管。已有实例 → 先停掉它（它会还原 hosts）→ 再启动新的 |
+
+控制端口默认 47823，被其他软件占用时会自动改用系统分配的随机端口，
+实际端口记在 `control.port` 里 —— 所以「停止旧实例」始终能找到入口。
+
+> 早期版本有个缺陷：命令行启动的实例没建控制通道，会变成「占了互斥体、
+> 却没人能停掉」的僵尸。现在所有启动路径都会建。
+
+## 性能设计
+
+链路里最贵的一步是 **TLS + ECH 握手（实测约 400ms）**，所以优化的核心是「别重复握手」。
+
+| 机制 | 作用 | 实测效果 |
+| --- | --- | --- |
+| HTTP/2 多路复用 | 多个并发请求跑在同一条已握手连接的不同 stream 上 | 6 并发：1016ms → **513ms** |
+| 单飞建连 | 并发时只有一个线程去握手，其余等它完成（而不是各自握手） | 并发时新建连接数 5 → **0** |
+| 启动预热 | 监听后立即在后台完成解析 + 握手 | 首个请求：2247ms → **295ms** |
+| 基础 SSLContext 缓存 | `load_default_certs()` 读系统证书库要 15ms，只做一次 | 省 15ms/连接 |
+| 响应体 list + join | 500KB 页面被切成 ~30 帧，避免 `bytes +=` 的 O(n²) 拷贝 | 大页面更快 |
+
+并发模型：每条上游连接一个读线程负责 `recv` 并分发事件，每个请求等自己的 `Event`；
+共享的 h2 状态用锁保护，socket 写单独串行化（否则两个线程的 `sendall` 会交错、破坏帧边界）。
+
+## 目录结构
+
+```
+linuxdo-accelerator/
+├─ src/                     ← 源码（平铺，不是包）
+│  ├─ cli.py  config.py  doh.py  ech.py
+│  ├─ ca.py   hosts.py   transport.py  proxy.py
+│  └─ toggle.py  elevate.py  notice.py
+├─ assets/icon.ico
+├─ dist/                    ← 打包产物（不入库）
+├─ main.py                  ← 入口（把 src/ 挂到 sys.path）
+├─ version_info.txt         ← exe 属性页信息
+├─ pyproject.toml
+└─ README.md
+```
+
+运行时数据**不在项目目录**里，也不在 exe 旁边：
+
+| 内容 | 位置 | 为什么 |
+| --- | --- | --- |
+| 根 CA、服务器证书、配置、ECH 缓存 | `%LOCALAPPDATA%\LinuxDo加速器\` | CA 必须持久：每次启动重新生成的话，系统信任库里的旧 CA 就对不上，浏览器会报证书错误 |
+| 日志 | `%TEMP%\LinuxDo加速器\logs\` | 只用于排错，不必长期保留 |
+
+所以把 exe 放到任何目录都不会在它旁边生成文件。想彻底清干净，删这两个目录 +
+从系统信任库移除证书即可（或跑 `--uninstall`）。
+
+注意：源码是**平铺在 `src/` 下**、不做成包（无 `__init__.py`），
+所以入口需要把 `src/` 加进 `sys.path`，打包时需要 `--paths src`。
+
+## 模块职责
 
 | 文件 | 职责 |
 | --- | --- |
 | `doh.py` | RFC 8484 二进制查询 + RFC 9460 HTTPS RR 解析 |
 | `ech.py` | ECHConfigList 解析（config_id / kem / public_name） |
-| `config.py` | 配置、多 DoH 回退、ECH 缓存 |
-| `transport.py` | utls(BoringSSL) 带 ECH 建连 + 最小 HTTP/1.1 客户端 |
-| `ca.py` | 本地根 CA 与域名证书签发 |
+| `config.py` | 配置、多 DoH 回退、ECH 缓存、exe 感知的数据目录 |
+| `transport.py` | utls(BoringSSL) 带 ECH 建连 + HTTP/2 多路复用会话池 |
+| `ca.py` | 本地根 CA、域名证书签发、系统信任库安装/卸载 |
 | `hosts.py` | hosts 写入与还原 |
 | `proxy.py` | 本地 TLS 终结代理 |
+| `toggle.py` | 双击开/关、单实例控制端口、一键还原 |
+| `elevate.py` | UAC 提权自我重启 |
+| `notice.py` | 提示弹窗 + 按需创建控制台（windowed 下 AllocConsole） |
 | `cli.py` | 命令行入口 |
-| `main.py` | 程序入口（`python main.py <子命令>`） |
+| `main.py` | 程序入口（无参数 = 开关） |
+
+## 使用前提（很重要）
+
+这个工具**不是通用梯子**，它只对同时满足三个条件的域名有效：
+
+1. 被运营商阻断（否则不需要）
+2. 托管在 **Cloudflare**
+3. 站点启用了 **ECH**
+
+`linux.do` 恰好三个都满足，所以本工具只接管 `linux.do`（及 `idcflare.com`）。
+`github.com`、`google.com` 这类不在 Cloudflare 上的站点它一概无效。
+
+另外：
+
+- 根证书装的是**本机私有 CA**，不对任何第三方站点生效；
+- 浏览器如果开了「安全 DNS（DoH）」，会**绕过 hosts** 导致失效，需要关掉；
+- Firefox 用自己的证书库，需要单独导入 `%LOCALAPPDATA%\LinuxDo加速器\certs\linuxdo-accelerator-ca.crt`。
+
+## 交付给别人的方式
+
+把 `LinuxDo加速器.exe` 单独发给对方即可。首次双击会在 `%LOCALAPPDATA%\LinuxDo加速器\` 生成证书与配置，
+日志写在 `%TEMP%\LinuxDo加速器\logs\`——**exe 旁边不会生成任何文件**。
 
 ## 与原项目的两点差异
 
 1. **不关闭上游证书校验。** 原项目用 `NoCertificateVerification` 无条件关闭校验，
    在它自己要对抗的网络环境里等于把会话交给中间人。这里默认开启校验（ECH 生效时
    CF 返回真实域名证书，能正常通过）。
-2. **不做 root 常驻 helper。** 原项目的特权 helper 存在任意本地用户驱动 root 操作的问题，
-   这里改为「需要时手动以管理员身份执行 `hosts on/off`」。
+2. **不做可执行任意命令的特权 helper。** 原项目的 root helper 通过一个 `chmod 0666` 的 socket
+   接受任意命令，任意本地用户都能驱动 root 操作。这里同样有常驻进程（双击后以管理员运行），
+   但控制通道只监听**回环地址**、需要**随机令牌**，且只支持一个动作：还原 hosts 并退出。
+   它不能执行任意命令，也不会提升他人的权限。
 
 ## 依赖
 

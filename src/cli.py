@@ -1,12 +1,12 @@
 '''命令行入口。
 
-子命令：
+双击（无参数）就是开关；子命令保留给排查和维护：
   fetch     直接用 ECH 抓一个 URL（验证隧道是否通）
   resolve   诊断某域名的 DoH / HTTPS RR / ECH 配置
   ech       查看/清空 ECH 缓存
   ca        生成根 CA 并打印证书路径与指纹
   hosts     写入或移除 hosts 接管
-  start     启动本地终结代理
+  start     启动本地终结代理（前台）
   status    查看当前配置与状态
 '''
 
@@ -14,23 +14,20 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import ca, config, doh, ech, hosts, transport
 
+log = logging.getLogger(__name__)
+
 
 def setup_logging(verbose: bool) -> None:
-    '''统一日志：默认 INFO 输出到 stderr（不污染 stdout 的响应体），-v 提升到 DEBUG。'''
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format='%(asctime)s %(levelname)-7s [%(name)s] %(message)s',
-        datefmt='%H:%M:%S',
-        stream=sys.stderr,
-    )
-    # h2/hpack 库的 DEBUG 日志极嘈杂（逐字节解码），抑制到 WARNING
-    logging.getLogger('hpack').setLevel(logging.WARNING)
-    logging.getLogger('h2').setLevel(logging.WARNING)
+    '''日志双写：控制台给人看，文件给排错看。'''
+    config.set_verbose(verbose)
+    config.configure_logging(verbose, console_stream=sys.stderr)
 
 
 def _cfg() -> config.Config:
@@ -47,20 +44,24 @@ def cmd_fetch(a: argparse.Namespace) -> int:
     url = a.url
     if '://' not in url:
         url = 'https://' + url
-    scheme, _, rest = url.partition('://')
-    if scheme != 'https':
+    parts = urlsplit(url)
+    if parts.scheme != 'https':
         print('仅支持 https', file=sys.stderr)
         return 2
-    hostport, _, path = rest.partition('/')
-    host = hostport.split(':')[0]
-    path = '/' + path if path else '/'
+    host = parts.hostname or ''
+    if not host:
+        print(f'无法从 URL 解析主机名: {a.url}', file=sys.stderr)
+        return 2
+    path = parts.path or '/'
+    if parts.query:
+        path += '?' + parts.query
     raw, src = prov.get(host)
-    print(f'ECH: {src}', file=sys.stderr)
+    log.info('ECH 来源：%s', src)
     resp, ip, accepted = transport.request(host, path, cfg, raw)
-    print(f'IP={ip} ECH_accepted={accepted} 状态={resp.status} {resp.reason}', file=sys.stderr)
+    log.info('IP=%s ECH=%s 状态=%d %s', ip, '是' if accepted else '否', resp.status, resp.reason)
     if a.save:
         Path(a.save).write_bytes(resp.body)
-        print(f'已保存 {len(resp.body)} 字节 -> {a.save}', file=sys.stderr)
+        log.info('已保存 %d 字节 -> %s', len(resp.body), a.save)
     print(resp.body[: a.preview].decode('utf-8', 'replace'))
     return 0 if resp.status < 400 else 1
 
@@ -110,20 +111,15 @@ def cmd_ca(a: argparse.Namespace) -> int:
     fp = ca.ca_fingerprint(cert_dir)
     print(f'根 CA 证书: {cert_path}')
     print(f'SHA-256 指纹: {fp}')
-    print('\n请把上面的 .crt 导入「受信任的根证书颁发机构」后重启浏览器。')
+    print(f'已安装到系统信任库: {ca.is_ca_trusted(cert_dir)}')
     if a.install:
-        import subprocess
-
-        if sys.platform == 'win32':
-            subprocess.run(['certutil', '-addstore', '-f', 'Root', str(cert_path)], check=False)
-        elif sys.platform == 'darwin':
-            subprocess.run(
-                ['security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-k',
-                 str(Path.home() / 'Library/Keychains/login.keychain-db'), str(cert_path)],
-                check=False,
-            )
+        if ca.install_ca(cert_dir):
+            print('已写入「受信任的根证书颁发机构」，重启浏览器后生效。')
         else:
-            print('请手动导入，例如: sudo cp {} /usr/local/share/ca-certificates/ && sudo update-ca-certificates'.format(cert_path))
+            print('安装失败，请以管理员身份运行。', file=sys.stderr)
+            return 1
+    elif not ca.is_ca_trusted(cert_dir):
+        print('\n尚未信任，可执行 `ca --install`（需管理员）或手动导入。')
     return 0
 
 
@@ -142,6 +138,7 @@ def cmd_hosts(a: argparse.Namespace) -> int:
 
 
 def cmd_start(a: argparse.Namespace) -> int:
+    import instance
     import proxy
 
     cfg = _cfg()
@@ -151,23 +148,36 @@ def cmd_start(a: argparse.Namespace) -> int:
         cfg.listen_port = a.port
     prov = _provider(cfg)
     cert_dir = config.data_dir() / 'certs'
-    print('提示: 先执行 `hosts on` 并信任本地 CA，然后用浏览器访问 https://linux.do', file=sys.stderr)
-    if not hosts.current_block(hosts._read_lines(hosts.hosts_path())):  # noqa: SLF001
-        print('警告: hosts 尚未指向本代理，浏览器不会走这里', file=sys.stderr)
+    log.info('提示：先执行 hosts on 并信任本地 CA，再用浏览器访问 https://linux.do')
+    if not hosts.has_block():
+        log.warning('hosts 尚未指向本代理，浏览器不会走这里')
+
+    # 命令行启动同样遵守单实例：已有实例时自动接管（先停旧的再启动），
+    # 这样换端口/改配置时不用先手动关掉旧的。
+    if not instance.takeover(cfg):
+        log.error('已有另一个实例在跑且无法停止，请先在任务管理器里结束它')
+        return 1
+
+    # ★ 必须建立控制通道。
+    # 否则这个实例会变成一个“占了互斥体、却没人能停掉”的僵尸。
+    # 命令行模式不改 hosts，所以退出时不需要额外还原，直接 os._exit 即可。
+    def _on_stop() -> None:
+        os._exit(0)
+
+    if instance.serve_control(cfg, _on_stop) is None:
+        log.error('无法建立控制通道，已取消启动（否则会变成无法关闭的实例）')
+        return 1
+
     try:
-        proxy.serve(cfg, prov, cert_dir, on_ready=lambda addr: print(f'已就绪 -> {addr}', flush=True))
-    except OSError as e:
+        proxy.serve(cfg, prov, cert_dir, on_ready=lambda addr: log.info('已就绪：%s', addr))
+    except (OSError, RuntimeError) as e:
         winerr = getattr(e, 'winerror', None)
         if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):
-            print(
-                f'启动失败: 无法绑定 {cfg.listen_host}:{cfg.listen_port}（端口被占用或无权限）\n'
-                '  排查: 其他加速器常占用 443（如 Steam++/Watt Toolkit 监听 0.0.0.0:443）。\n'
-                '  处理: 关闭该加速器的系统加速功能，或以管理员身份运行，\n'
-                '        或改用其他端口验证链路: start --port 8443',
-                file=sys.stderr,
-            )
+            log.error('无法绑定 %s:%s（端口被占用或无权限）', cfg.listen_host, cfg.listen_port)
+            log.error('  常见占用者：Steam++ / Watt Toolkit（监听 0.0.0.0:443）')
+            log.error('  处理：关闭其「系统加速」功能，或用 start --port 8443 先验证链路')
         else:
-            print(f'启动失败: {type(e).__name__}: {e}', file=sys.stderr)
+            log.error('启动失败：%s: %s', type(e).__name__, e)
         return 1
     return 0
 
@@ -181,14 +191,21 @@ def cmd_status(a: argparse.Namespace) -> int:
     print(f'监听: {cfg.listen_host}:{cfg.listen_port} (hosts -> {cfg.hosts_target})')
     print(f'上游证书校验: {cfg.verify_upstream}')
     print(f'管理员权限: {hosts.is_admin()}')
+    print(f'根证书已信任: {ca.is_ca_trusted(config.data_dir() / "certs")}')
     print(hosts.describe())
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog='linux-test', description='linux.do 本地加速器（DoH 取 ECH + 本地终结代理）')
+    ap = argparse.ArgumentParser(
+        prog='LinuxDo加速器',
+        description='LinuxDo 本地加速器（DoH 取 ECH + 本地终结代理）。不带参数运行即开启/关闭。',
+    )
     ap.add_argument('-v', '--verbose', action='store_true', help='输出 DEBUG 级日志')
-    sub = ap.add_subparsers(dest='cmd', required=True)
+    ap.add_argument('--stop', action='store_true', help='停止加速（等同于再次双击）')
+    ap.add_argument('--status', action='store_true', help='用弹窗显示当前状态')
+    ap.add_argument('--uninstall', action='store_true', help='一键还原：停代理、撤 hosts、卸载根证书')
+    sub = ap.add_subparsers(dest='cmd')
 
     f = sub.add_parser('fetch', help='直接用 ECH 抓取 URL')
     f.add_argument('url')
@@ -223,11 +240,49 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main() -> int:
+def _ensure_stdio() -> None:
+    '''打包成窗口程序后 stdout/stderr 是 None，任何 print 都会抛异常。
+
+    这里兜底到 devnull，避免「双击后什么也没发生就消失」——
+    真正的反馈靠 notice 弹窗和日志文件。
+    '''
+    import os
+
+    for name in ('stdout', 'stderr'):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, 'w', encoding='utf-8', errors='replace'))
+
+
+def _run() -> int:
     ap = build_parser()
     a = ap.parse_args()
     setup_logging(a.verbose)
-    return int(a.func(a))
+
+    if a.cmd:
+        return int(a.func(a))
+
+    # 无子命令 = 双击模式
+    import toggle
+
+    cfg = config.load_config()
+    if a.uninstall:
+        return toggle.uninstall(cfg)
+    if a.stop:
+        return toggle.stop(cfg, need_admin=True)
+    if a.status:
+        return toggle.show_status(cfg)
+    return toggle.toggle(cfg)
+
+
+def main() -> int:
+    _ensure_stdio()
+    try:
+        return _run()
+    except KeyboardInterrupt:
+        # 兵底：CPython 在某些位置（如 except 块内的 continue）抛出的
+        # 异步 KeyboardInterrupt 会绕过内层 except——绝不能让它变成 traceback
+        logging.getLogger('cli').info('收到 Ctrl+C，已退出')
+        return 130
 
 
 if __name__ == '__main__':

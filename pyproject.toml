@@ -1,7 +1,7 @@
 [project]
-name = "linux-test"
+name = "linuxdo-accelerator"
 version = "0.1.0"
-description = "Add your description here"
+description = "LinuxDo 本地加速器：DoH 取 ECH 配置 + 本地 TLS 终结代理"
 readme = "README.md"
 authors = [
     { name = "wefashe", email = "wefashe@qq.com" }
@@ -9,7 +9,6 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "cryptography>=50.0.2",
-    "dnspython>=2.9.2",
     "h2>=4.4.1",
     "utls>=2026.10.3",
 ]

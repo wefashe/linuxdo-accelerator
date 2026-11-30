@@ -1,0 +1,33 @@
+# PyInstaller 版本资源：让 exe 的「属性 → 详细信息」能看出这是什么程序。
+# 打包时用 --version-file version_info.txt 引入。
+VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=(0, 1, 0, 0),
+        prodvers=(0, 1, 0, 0),
+        mask=0x3F,
+        flags=0x0,
+        OS=0x40004,
+        fileType=0x1,
+        subtype=0x0,
+        date=(0, 0),
+    ),
+    kids=[
+        StringFileInfo(
+            [
+                StringTable(
+                    '080404B0',
+                    [
+                        StringStruct('CompanyName', 'LinuxDo Accelerator'),
+                        StringStruct('FileDescription', 'LinuxDo 加速器 - 本地 ECH 加速代理'),
+                        StringStruct('FileVersion', '0.1.0'),
+                        StringStruct('InternalName', 'LinuxDo加速器'),
+                        StringStruct('OriginalFilename', 'LinuxDo加速器.exe'),
+                        StringStruct('ProductName', 'LinuxDo 加速器'),
+                        StringStruct('ProductVersion', '0.1.0'),
+                    ],
+                )
+            ]
+        ),
+        VarFileInfo([VarStruct('Translation', [0x0804, 1200])]),
+    ],
+)

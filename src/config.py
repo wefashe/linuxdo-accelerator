@@ -1,0 +1,508 @@
+'''配置、文件路径、日志、ECH 缓存 —— 整个程序的"地基"。
+
+════════════════════════════════════════════════════════════════════
+【本模块负责四件事】
+════════════════════════════════════════════════════════════════════
+  1. 决定文件放哪（data_dir / log_dir）
+  2. 配置日志怎么输出（configure_logging）
+  3. 定义所有可调参数（Config）
+  4. 获取并缓存 ECH 配置（EchProvider）
+
+════════════════════════════════════════════════════════════════════
+【为什么 ECH 配置需要"多级回退"？】
+════════════════════════════════════════════════════════════════════
+
+ECH 配置（公钥）是由 DNS 下发的（见 doh.py）。问题是：
+  - 国内明文 DNS 会被污染 → 必须用 DoH
+  - 私有 DoH 服务经常限流/超时 → 单点不可靠
+  - 每次请求都去查一次 → 又慢又容易被封
+
+所以这里设计了四级回退，从快到慢、从省事到兜底：
+
+  ① 内存/磁盘缓存命中      → 最快，不打网络（有效期 1 小时）
+  ② 查目标域名自己的 HTTPS 记录 → 正常路径
+  ③ 查另一个「共用同一把 CF 公钥」的域名 → 私有 DoH 挂了时的备胎
+  ④ 用已经过期的缓存        → 最后兜底，宁可旧也别没有
+
+为什么 ③ 能成立？
+Cloudflare 全球边缘共用同一组 ECH 密钥。实测 linux.do 和 jsdelivr.com
+下发的 ECHConfigList **逐字节完全相同**。所以万一下不到 linux.do 的，
+拿 jsdelivr.com 的也能用。
+'''
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import doh
+import ech
+
+log = logging.getLogger(__name__)
+
+# 这两个变量用来缓存路径计算结果。
+# 原因：导入模块时会连续调用几次 data_dir()，每次都重新算路径 + 建目录
+# 属于纯浪费，缓存起来只算一次。
+_data_dir_cache: Path | None = None
+_log_dir_cache: Path | None = None
+
+
+def data_dir() -> Path:
+    r'''持久数据目录：存证书、配置、ECH 缓存。位置固定为
+    %LOCALAPPDATA%\LinuxDo加速器
+
+    为什么不放 exe 旁边？
+      用户希望"绿色"体验：把 exe 放哪，周围都不留东西。
+    为什么不放临时目录？
+      ★ 关键：证书**必须持久**。
+      如果每次启动都生成一套新 CA，系统信任库里那个旧的 CA 就对不上了，
+      浏览器会报"证书不受信任"，用户每次开都得重新装一次证书。
+      CA 的私钥丢了更麻烦——已安装的证书等于作废。
+
+    %LOCALAPPDATA% 是当前用户私有目录，其他用户默认读不到，
+    比放在共享目录里存放私钥更安全。
+    '''
+    global _data_dir_cache
+    if _data_dir_cache is not None:
+        return _data_dir_cache
+    root = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'LinuxDo加速器'
+    root.mkdir(parents=True, exist_ok=True)
+    _data_dir_cache = root
+    return root
+
+
+def log_dir() -> Path:
+    r'''日志目录：%TEMP%\LinuxDo加速器\logs
+
+    日志只用来排错，没有长期保留的价值，所以放临时区，
+    不占用用户的持久空间（系统清理临时文件时一起清掉也无所谓）。
+    '''
+    global _log_dir_cache
+    if _log_dir_cache is not None:
+        return _log_dir_cache
+    # resolve() 把 Windows 的 8.3 短名（形如 WENFS3~1）还原成完整用户名，
+    # 否则日志里打出来的路径用户根本没法直接复制粘贴打开。
+    base = Path(os.environ.get('TEMP') or tempfile.gettempdir()).resolve() / 'LinuxDo加速器'
+    d = base / 'logs'
+    d.mkdir(parents=True, exist_ok=True)
+    _log_dir_cache = d
+    return d
+
+
+# 全局 verbose 开关。
+# 为什么用全局变量而不是参数传递？
+# 因为程序"双击 → 提权 → 新进程重新配置日志"时，新进程拿不到原始命令行参数，
+# 只能通过模块级状态把"要不要详细日志"这个意图传递下去。
+_verbose = False
+
+
+def set_verbose(on: bool) -> None:
+    '''记录"是否要详细日志"这个全局开关。'''
+    global _verbose
+    _verbose = on
+
+
+def is_verbose() -> bool:
+    '''读取全局 verbose 开关（供重新配置日志时使用）。'''
+    return _verbose
+
+
+def configure_logging(verbose: bool = False, console_stream=None) -> None:
+    '''配置日志：一次调用，配出两套不同用途的输出。
+
+    ═══════════════════════════════════════════════════════════════
+    【核心思路：一条日志，两种读者】
+    ═══════════════════════════════════════════════════════════════
+
+    控制台 → 给普通用户看：只要知道"现在在干嘛、成没成功"
+    文件   → 给排错用：    出问题时能定位到"哪一行、哪个线程"
+
+    实现靠的是 logging 的分级过滤：
+
+        root 的级别设为 DEBUG（最宽）
+              ↓ 把日志分发给下面两个 handler
+        ┌─────────────┴─────────────┐
+        控制台 handler              文件 handler
+        level = INFO                level = DEBUG
+        （-v 时才降到 DEBUG）        （全部收）
+        格式：14:23:11  消息          格式：2026-12-01 14:23:11.482 INFO [proxy:259] (Thread-1) 消息
+
+    这样一来，代码里只要写 log.debug(...) 写技术细节，它自然只进文件；
+    写 log.info(...) 写用户关心的状态，两处都能看到。
+    不需要维护两套日志调用。
+
+    ═══════════════════════════════════════════════════════════════
+    【为什么这个函数可以被重复调用？】
+    ═══════════════════════════════════════════════════════════════
+    打包成 windowed 程序时，初始没有控制台（输出被丢进 null）。
+    等真正要跑代理时，程序会 AllocConsole() 现开一个窗口，
+    那时就需要把日志**重新绑定**到新的控制台流上。
+    所以这个函数每次都会先清空旧 handler，再按新参数重建。
+    '''
+    import logging
+    import logging.handlers
+
+    root = logging.getLogger()
+
+    # ① 先拆掉所有旧 handler（重复调用时不拆会重复输出）
+    for h in list(root.handlers):
+        root.removeHandler(h)
+        try:
+            h.close()
+        except Exception:  # 旧 handler 关不掉也不影响新配置，忽略
+            pass
+
+    # ② root 级别放到最宽。真正的过滤交给下面各个 handler 自己做。
+    #    如果这里设成 INFO，那 log.debug() 在 root 这一层就被丢弃了，
+    #    文件 handler 也就收不到 DEBUG 日志了。
+    root.setLevel(logging.DEBUG)
+
+    # ③ 控制台 handler（用户视角）
+    if console_stream is not None:
+        ch = logging.StreamHandler(console_stream)
+        ch.setFormatter(logging.Formatter('%(asctime)s  %(message)s', datefmt='%H:%M:%S'))
+        # 默认只到 INFO；加 -v 才降到 DEBUG 显示技术细节
+        ch.setLevel(logging.DEBUG if verbose else logging.INFO)
+        root.addHandler(ch)
+
+    # ④ 文件 handler（排错视角）
+    try:
+        fh = logging.handlers.RotatingFileHandler(
+            log_dir() / 'accelerator.log',
+            maxBytes=2_000_000,  # 单文件 2MB
+            backupCount=3,       # 最多留 3 个历史文件（.1 .2 .3）
+            encoding='utf-8',
+        )
+        # 格式里的占位符含义：
+        #   %(asctime)s.%(msecs)03d → 时间 + 三位毫秒
+        #   %(levelname)-7s          → 级别（左对齐补空格，便于肉眼对齐）
+        #   %(name)s:%(lineno)d      → 模块名:行号，出问题直接跳转
+        #   %(threadName)s           → 线程名，并发问题一眼看出是哪个连接
+        fh.setFormatter(
+            logging.Formatter(
+                '%(asctime)s.%(msecs)03d %(levelname)-7s [%(name)s:%(lineno)d] (%(threadName)s) %(message)s',
+                datefmt='%Y-%m-%d %H:%M:%S',
+            )
+        )
+        fh.setLevel(logging.DEBUG)
+        root.addHandler(fh)
+    except OSError:
+        # 日志写不了（目录只读、磁盘满）不应该让整个程序起不来
+        pass
+
+    # ⑤ 一个 handler 都没有时，加个"黑洞"handler 避免 logging 报警告
+    if not root.handlers:
+        root.addHandler(logging.NullHandler())
+
+    # ⑥ 压制第三方库的噪音。
+    # h2/hpack 在 DEBUG 级别会逐字节打印帧内容，一次请求几千行，
+    # 把我们要看的日志全冲没了。
+    logging.getLogger('hpack').setLevel(logging.WARNING)
+    logging.getLogger('h2').setLevel(logging.WARNING)
+
+
+# 这两个路径是模块级常量：一导入 config 就确定下来。
+CONFIG_PATH = data_dir() / 'config.json'
+CACHE_PATH = data_dir() / 'ech-cache.json'
+
+
+@dataclass
+class Config:
+    '''所有可调参数。
+
+    用 dataclass 是为了自动获得"构造函数 + 默认值 + 转字典"，
+    省掉手写一堆 __init__。
+    '''
+
+    # ── DNS 相关 ────────────────────────────────────────────────
+    # 多个 DoH 服务器，按顺序尝试。第一个不行就用第二个……
+    # 默认这个是第三方提供的私有 DoH（比公共 DoH 更不容易被限流）。
+    doh_endpoints: list[str] = field(
+        default_factory=lambda: ['https://aaa.ddd.oaifree.com/query-dns']
+    )
+    # 备用域名：当目标域名的 ECH 配置拿不到时，改问这个域名。
+    # 前提是它和目标域名共用同一把 Cloudflare 公钥（见模块顶部的解释）。
+    ech_fallback_domain: str = 'jsdelivr.com'
+
+    # ── 要接管哪些域名 ──────────────────────────────────────────
+    # 本工具只处理这些站点，其余流量完全不碰。
+    # 用"后缀匹配"：填 linux.do 也能覆盖 www.linux.do 这类子域。
+    proxy_domains: list[str] = field(default_factory=lambda: ['linux.do', 'idcflare.com'])
+
+    # ── 本地监听 ────────────────────────────────────────────────
+    # 为什么不监听 127.0.0.1？
+    # 因为大量本地软件都用 127.0.0.1:443，容易抢端口。
+    # 127.x.x.x 整段都是本机回环地址，随便挑一个不常用的即可。
+    listen_host: str = '127.211.73.84'
+    listen_port: int = 443
+    # hosts 里要把域名指向哪个 IP。留 None 表示直接用 listen_host。
+    hosts_ip: str | None = None
+
+    # ── 缓存与超时 ──────────────────────────────────────────────
+    # ECH 配置缓存多久（秒）。CF 不常换密钥，1 小时足够，
+    # 又不至于太久导致密钥轮换后还用旧的。
+    ech_cache_ttl: int = 3600
+    # 建立 TCP + TLS 握手的超时（秒）
+    connect_timeout: float = 10.0
+    # 读响应的超时（秒）。★ 必须比握手超时大：
+    # Discourse 的"长轮询"（用于实时推送新帖）会故意挂几十秒不返回，
+    # 给短了这些请求全会失败，页面看起来就是"卡住"。
+    read_timeout: float = 60.0
+
+    # ── 安全 ────────────────────────────────────────────────────
+    # 是否校验上游（Cloudflare）的证书。
+    # 参考项目为了"能连上"直接关掉了校验，但那等于放弃了对中间人的防护。
+    # 本项目保持开启：ECH 生效时 CF 返回的是 linux.do 的真实证书，能正常通过。
+    verify_upstream: bool = True
+
+    # ── 进程控制 ────────────────────────────────────────────────
+    # 本地控制端口。一个端口身兼两职：
+    #   1) 单实例锁：第二次双击时，能连上就说明已有实例在跑
+    #   2) 停止通道：向它发指令，让常驻进程自己还原 hosts 并退出
+    #      （这样"关闭"不需要再弹一次管理员授权）
+    control_port: int = 47823
+
+    @property
+    def hosts_target(self) -> str:
+        '''hosts 里该写哪个 IP：优先 hosts_ip，没配就用监听地址。'''
+        return self.hosts_ip or self.listen_host
+
+    def matches(self, host: str) -> bool:
+        '''判断某个域名是否归本工具管。
+
+        用后缀匹配而不是全等，这样配了 linux.do 也能覆盖 onedrive.linux.do。
+        但要小心：必须要求 host 等于规则本身，或者以「.规则」结尾，
+        否则 "notlinux.do" 这种恶意域名也会被误判命中。
+        '''
+        host = host.lower().rstrip('.')
+        return any(
+            host == d or host.endswith('.' + d)
+            for d in (x.lower() for x in self.proxy_domains)
+        )
+
+
+def load_config(path: Path | None = None) -> Config:
+    '''读取配置文件；文件不存在或损坏时用默认值并重写一份。
+
+    ★ 为什么每个字段都要校验类型？
+      配置文件是明文 JSON，用户可以手改。手改出错很常见，比如：
+        "listen_port": "443"     ← 写成字符串
+        "proxy_domains": []      ← 清空了
+      如果不校验：
+        - 字符串端口会一路传到 socket.bind() 才炸，报错信息还很难懂
+        - 空域名列表会让代理"一个域名都不接管"，用户以为程序坏了
+      所以这里在入口就挡住，并留下一条 warning 提示用户。
+    '''
+    p = path or CONFIG_PATH
+    if not p.exists():
+        cfg = Config()
+        save_config(cfg, p)
+        return cfg
+
+    try:
+        raw = json.loads(p.read_text('utf-8'))
+    except (json.JSONDecodeError, OSError, ValueError):
+        # 文件坏了不能让所有命令集体崩溃 → 重建默认配置
+        cfg = Config()
+        save_config(cfg, p)
+        return cfg
+
+    if not isinstance(raw, dict):
+        cfg = Config()
+        save_config(cfg, p)
+        return cfg
+
+    known = {f for f in Config.__dataclass_fields__}
+    defaults = Config()
+    values: dict[str, object] = {}
+
+    for k, v in raw.items():
+        if k not in known:
+            continue  # 不认识的字段直接忽略（兼容旧版本配置）
+        default = getattr(defaults, k)
+
+        if default is not None:  # None 表示可选字段（如 hosts_ip），不做类型校验
+            if isinstance(default, bool):
+                # ★ bool 必须单独判断：Python 里 True/False 也是 int，
+                #   如果按 int 判断，"verify_upstream": 1 会被当成合法值。
+                ok = isinstance(v, bool)
+            elif isinstance(default, float):
+                # 浮点字段允许传整数（30 和 30.0 等价）
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool)
+            elif isinstance(default, list):
+                # 必须是非空的字符串列表：空列表会让程序什么都不接管
+                ok = (
+                    isinstance(v, list)
+                    and bool(v)
+                    and all(isinstance(x, str) for x in v)
+                )
+            else:
+                ok = isinstance(v, type(default))
+
+            if not ok:
+                log.warning('配置项 %s 的值不合理，已忽略（保留默认）', k)
+                continue
+
+        values[k] = v
+
+    return Config(**values)  # type: ignore[arg-type]
+
+
+def save_config(cfg: Config, path: Path | None = None) -> None:
+    '''把配置写成 JSON 文件（带缩进，用户手工编辑时看得清）。'''
+    p = path or CONFIG_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(asdict(cfg), indent=2, ensure_ascii=False), 'utf-8')
+
+
+class EchProvider:
+    '''负责拿到某个域名的 ECH 配置，并处理缓存与各种回退。
+
+    一次 get() 的完整决策顺序：
+
+        缓存有效？ ──是──→ 直接用（0 次网络请求）
+            │否
+            ↓
+        查目标域名的 HTTPS 记录 ──成功──→ 存缓存并返回
+            │失败
+            ↓
+        查备用域名（共用 CF 公钥） ──成功──→ 存缓存并返回
+            │失败
+            ↓
+        有旧缓存吗？ ──有──→ 用过期的旧值（聊胜于无）
+            │没有
+            ↓
+        返回 (None, 失败原因)
+    '''
+
+    def __init__(self, cfg: Config, cache_path: Path | None = None) -> None:
+        self.cfg = cfg
+        self.cache_path = cache_path or CACHE_PATH
+        # 内存里的缓存字典：{域名: {ech: base64字符串, expires: 时间戳, ...}}
+        self._cache: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        '''启动时从磁盘读入缓存（这样重启后不用重新查）。'''
+        if self.cache_path.exists():
+            try:
+                self._cache = json.loads(self.cache_path.read_text('utf-8'))
+            except (json.JSONDecodeError, OSError):
+                self._cache = {}
+
+    def _save(self) -> None:
+        '''把缓存写回磁盘。写失败不影响运行（内存里还有）。'''
+        try:
+            self.cache_path.write_text(json.dumps(self._cache, indent=2), 'utf-8')
+        except OSError:
+            pass
+
+    def _cached(self, host: str) -> bytes | None:
+        '''查内存缓存。命中且未过期才返回，否则返回 None。'''
+        item = self._cache.get(host)
+        if not item:
+            return None
+        if time.time() > item.get('expires', 0):
+            log.debug('ECH 缓存 %s 已过期', host)
+            return None
+        try:
+            # 缓存里存的是 base64 文本，解码回原始字节
+            raw = base64.b64decode(item['ech'])
+            log.debug('ECH 缓存命中 %s', host)
+            return raw
+        except (KeyError, TypeError, ValueError):
+            # 缓存内容坏了 → 当作没有，重新去查
+            return None
+
+    def _store(self, host: str, raw: bytes) -> None:
+        '''把 ECH 配置写入缓存并落盘。
+
+        为什么要 base64？因为 ECH 是二进制，JSON 存不了裸字节，
+        base64 是"把二进制转成安全文本"的通用做法。
+        '''
+        self._cache[host] = {
+            'ech': base64.b64encode(raw).decode(),
+            'expires': time.time() + self.cfg.ech_cache_ttl,
+            'fetched_at': int(time.time()),  # 记录抓取时间，便于人工排查
+        }
+        self._save()
+
+    def get(self, host: str, use_cache: bool = True) -> tuple[bytes | None, str]:
+        '''获取 ECH 配置。
+
+        返回：(ECHConfigList 原始字节, 来源说明)
+        拿不到时返回 (None, 失败原因) —— 调用方据此判断要不要继续。
+
+        use_cache=False 用于强制刷新（例如 `ech --refresh`）。
+        '''
+        # ── 第 ① 级：缓存 ──────────────────────────────────────
+        if use_cache:
+            hit = self._cached(host)
+            if hit:
+                return hit, f'{host}(缓存)'
+
+        # ── 第 ② 级：直接问目标域名 ────────────────────────────
+        # 注意 try/except/else 这个组合：
+        #   try 正常走完（没抛异常）→ 执行 else
+        #   抛异常 → 执行 except
+        # 没有这两种中的任何一种情况是"不可能"的，所以 detail 一定被赋值。
+        try:
+            log.debug('DoH 查询 %s 的 HTTPS RR', host)
+            rec = doh.https_record(host, self.cfg.doh_endpoints)
+            if rec and rec.ech:
+                self._store(host, rec.ech)
+                log.debug('取得 %s 的 ECH 配置（%dB）', host, len(rec.ech))
+                return rec.ech, host
+        except (RuntimeError, OSError, ValueError) as e:
+            # 只取最后一行的原因，避免把多服务器失败的长消息塞进日志
+            detail = str(e).splitlines()[-1] if str(e) else type(e).__name__
+            log.debug('DoH 查询 %s 失败: %s', host, e)
+        else:
+            # 查询成功但结果里没有 ech 字段
+            detail = '目标域名无 ech 记录'
+
+        # ── 第 ③ 级：问备用域名（共用 CF 公钥）────────────────
+        fb = self.cfg.ech_fallback_domain
+        if fb and fb != host:
+            log.debug('尝试共享密钥回退: %s', fb)
+            try:
+                rec = doh.https_record(fb, self.cfg.doh_endpoints)
+                if rec and rec.ech:
+                    # 注意：这里把这个配置存成 host 的缓存。
+                    # 前提是两者共用同一把密钥——本模块开头已验证过。
+                    self._store(host, rec.ech)
+                    return rec.ech, f'{fb}(共享密钥回退)'
+            except (RuntimeError, OSError, ValueError) as e:
+                detail += f'; 回退也失败: {type(e).__name__}'
+                log.debug('回退域名 %s 也失败: %s', fb, e)
+
+        # ── 第 ④ 级：过期缓存兜底 ──────────────────────────────
+        # 前面全失败了。手头如果有旧配置，宁可用旧的也别让程序彻底没法工作。
+        # 风险：如果 CF 已经轮换密钥，旧配置可能被拒（握手失败），
+        #       但那只影响"这次连不上"，不会造成更坏的后果。
+        stale = self._cache.get(host)
+        if stale:
+            try:
+                return base64.b64decode(stale['ech']), f'{host}(过期缓存兜底)'
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        return None, detail
+
+    def describe(self, host: str) -> str:
+        '''把某域名的 ECH 配置拼成一行可读文本（供 `ech` 命令展示）。'''
+        raw, src = self.get(host)
+        if not raw:
+            return f'{host}: 未取得 ECH 配置（{src}）'
+        try:
+            cfg = ech.parse_best(raw)
+        except ValueError as e:
+            # 解析失败也只是显示问题，不应该让命令崩掉
+            return f'{host} <- {src}: {len(raw)}B 解析失败（{e}）'
+        return f'{host} <- {src}: {cfg.describe() if cfg else f"{len(raw)}B 无可用的 ECH 配置"}'

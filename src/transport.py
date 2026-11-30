@@ -1,0 +1,958 @@
+'''上游传输层 —— 真正「翻墙」的那一层：建 TLS + 塞 ECH + 跑 HTTP/2。
+
+════════════════════════════════════════════════════════════════════
+【本模块在整条链路里的位置】
+════════════════════════════════════════════════════════════════════
+
+  浏览器 ──明文 HTTP──> proxy.py（本地代理）──> 【本模块】──加密──> Cloudflare
+
+proxy.py 拿到的已经是解密后的普通 HTTP 请求（它用本地 CA 终结了 TLS）。
+本模块要做的是：把这些请求重新加密，并且**不让运营商看出目标是 linux.do**。
+
+════════════════════════════════════════════════════════════════════
+【四个必须理解的概念】
+════════════════════════════════════════════════════════════════════
+
+① 为什么必须用 utls，不能用 Python 自带的 ssl？
+
+   因为 ECH 这个功能只有 BoringSSL（Chrome 用的 TLS 库）实现了。
+   CPython 的 ssl 模块、系统 curl、curl_cffi —— 全都不支持 ECH。
+   utls 是 BoringSSL 的 Python 绑定，是目前唯一的选择。
+
+② TLS 指纹是什么？为什么它也会被识别？
+
+   不同 TLS 库握手时发的参数集合（支持的加密套件顺序、扩展顺序、
+   椭圆曲线列表……）有一点点差别，形成类似指纹的特征。
+   运营商会用来判断「这是个脚本还是真浏览器」，Cloudflare 也会。
+   utls 的 set_fingerprint('chrome:stable') 就是让握手包看起来
+   和真实 Chrome 一模一样。
+
+③ HTTP/2 为什么是必需的？
+
+   Cloudflare 的 Turnstile 人机验证会发现一个矛盾：
+   「Your TLS handshake looks like Chrome, but you speak HTTP/1.1」
+   —— 真浏览器从不用 h1 访问 CF 这种大站。这个矛盾会被判定为可疑，
+   验证就被卡死。所以必须真的用 h2 说话。
+
+④ 为什么要连接池/多路复用？
+
+   建立一条 TLS + ECH 连接大约要 400ms（两次网络往返）。
+   一个网页有几十个资源（JS/CSS/图片）。如果每个资源都重新握手，
+   打开一个页面就要几十秒。
+   HTTP/2 允许「在一条连接上同时跑多个请求」（多路复用），
+   所以本模块维护一个连接池，尽量复用已握手的连接。
+
+════════════════════════════════════════════════════════════════════
+【与参考项目的一处刻意差异】
+════════════════════════════════════════════════════════════════════
+原项目对所有上游连接无条件关闭证书校验（NoCertificateVerification）。
+那等于在当前这种网络环境里把会话交给任何中间人。
+这里默认开启校验：ECH 生效时 CF 返回的是 linux.do 的真实证书，能正常通过。
+校验失败反而是个报警——说明 ECH 没生效或被中间人插手了。
+'''
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import logging
+import socket
+import ssl
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+
+import h2.config
+import h2.connection
+import h2.events
+import h2.exceptions
+import utls
+
+import doh
+from config import Config
+
+log = logging.getLogger(__name__)
+
+# 进程内 IP 缓存：固定同一时段的 CF 边缘节点。
+# Turnstile 挑战的一串请求必须命中同一 edge（同一 ray），否则 token 被判无效；
+# 而 CF DNS 是轮询的，每次解析可能返回不同顺序的 IP。
+_ip_cache: dict[str, tuple[float, list[str]]] = {}
+_IP_CACHE_TTL = 600  # 10 分钟
+
+
+@dataclass
+class UpstreamResponse:
+    '''上游（Cloudflare）返回的响应，已经解码成明文。
+
+    注意 body 是**解压并解密后**的原始内容，可以直接发给浏览器。
+    reason 是状态码对应的短语（如 200 → 'OK'），仅用于显示。
+    '''
+
+    status: int
+    reason: str
+    headers: list[tuple[str, str]] = field(default_factory=list)
+    body: bytes = b''
+
+    def header(self, name: str) -> str | None:
+        '''按名字取某个响应头（不区分大小写，HTTP 头名本来就不区分）。'''
+        low = name.lower()
+        for k, v in self.headers:
+            if k.lower() == low:
+                return v
+        return None
+
+
+# 基础 SSLContext 缓存：load_default_certs() 要读系统证书库，实测 15ms/次。
+# SSLContext 可跨连接复用（每次 wrap_socket 生成独立的 SSLSocket）。
+_base_ctx_cache: dict[bool, utls.SSLContext] = {}
+
+
+def _base_context(cfg: Config) -> utls.SSLContext:
+    '''创建（并缓存）一个配置好指纹和证书策略的 TLS 上下文。
+
+    每次调用都新建一个 utls.SSLContext 会很慢——因为 load_default_certs()
+    要去读 Windows 的证书存储，实测 15ms。而 SSLContext 本身可以跨连接复用
+    （wrap_socket 每次会生成独立的连接对象），所以缓存起来。
+
+    返回值是「基础上下文」，还没有装载 ECH 配置。
+    每条具体连接会再调用 set_ech_configs() 派生出一份带 ECH 的副本。
+    '''
+    cached = _base_ctx_cache.get(cfg.verify_upstream)
+    if cached is not None:
+        return cached
+
+    ctx = utls.SSLContext()
+    # 载入系统信任的根证书，后续才能校验 CF 发来的证书
+    ctx.load_default_certs()
+    # 让 TLS 握手包和最新版 Chrome 一致（对抗指纹识别）
+    ctx.set_fingerprint('chrome:stable')
+    # ALPN：告诉服务器我支持哪些应用层协议。
+    # 列表顺序即优先级：优先 h2，服务器不支持时退回 http/1.1。
+    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+
+    if cfg.verify_upstream:
+        # check_hostname：证书上的域名必须和我们要连的域名一致
+        ctx.check_hostname = True
+        # CERT_REQUIRED：证书链必须能追到一个受信任的根证书
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    else:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    _base_ctx_cache[cfg.verify_upstream] = ctx
+    return ctx
+
+
+def resolve_ips(host: str, cfg: Config) -> list[str]:
+    '''查域名的真实 IP（带进程内缓存）。
+
+    【为什么要自己解析，而不是让系统去连？】
+    因为系统 DNS 已经被污染，会把 linux.do 解析到假地址（如 108.160.x）。
+    直接连那个假 IP 只会超时。所以必须自己用 DoH 问出真实地址。
+
+    【为什么要缓存】
+    Cloudflare 有很多个边缘节点，DNS 轮询会返回不同顺序的 IP。
+    偏偏它的 Turnstile 人机验证要求：从开始到完成的一串请求必须
+    打在同一台边缘节点上（同一个 ray id），否则判定 token 无效。
+    缓存 10 分钟就能保证“这一小段时间内都连同一批 IP”，
+    不会自己在挑战过程中把同一个会话打到不同节点上。
+    '''
+    now = time.time()
+    cached = _ip_cache.get(host)
+    if cached and now - cached[0] < _IP_CACHE_TTL:
+        log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+        return cached[1]
+    ips = _resolve_ips_fresh(host, cfg)
+    if ips:
+        _ip_cache[host] = (now, ips)
+    return ips
+
+
+def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
+    '''真正去解析（先 DoH，最后退到系统 DNS）。'''
+    try:
+        ips = doh.addresses(host, cfg.doh_endpoints)
+        if ips:
+            log.debug('DoH 解析 %s -> %s', host, ips)
+            return ips
+    except (RuntimeError, OSError, ValueError) as e:
+        log.debug('DoH 解析 %s 失败: %s', host, e)
+
+    # 最后退路：系统 DNS。
+    # 它很可能返回被污染的地址，但至少有东西可试——
+    # 总比直接“无法解析”让用户完全用不了。失败时日志里能看出来。
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+        ips = [str(i[4][0]) for i in infos]
+        log.debug('回退系统 DNS 解析 %s -> %s', host, ips)
+        return ips
+    except OSError as e:
+        log.debug('系统 DNS 解析 %s 也失败: %s', host, e)
+        return []
+
+
+def open_tls(
+    host: str, cfg: Config, ech_bytes: bytes | None, port: int = 443
+) -> tuple[ssl.SSLSocket, str, utls.SSLContext]:
+    '''建立一条带 ECH 的 TLS 连接。返回 (已握手的 socket, 实际连的 IP, context)。
+
+    完整流程：
+      DoH 解 IP  →  TCP 连接  →  带 ECH 的 TLS 握手
+
+    【为什么每个 IP 都要试一遍】
+    CF 一个域名下有多个边缘 IP，可能某些当前不可达（被单独干扰/下线）。
+    全部失败后还清一次 IP 缓存重试——因为缓存的地址可能已经过期。
+
+    【★ 一个很容易踩的坑】
+    utls 的 set_ech_configs() 不会修改原对象，而是**返回一个新的 context**。
+    如果写成 ctx.set_ech_configs(x) 而不用返回值，ECH 会静静失效——
+    不报错，只是握手时仅发一个 GREASE 占位，外层 SNI 仍然是 linux.do，
+    结果直接被墙 RST。这个坑排查起来非常痛苦，一定记住要接住返回值。
+    '''
+    ctx = _base_context(cfg)
+    if ech_bytes:
+        # 必须用返回值！见上面 docstring 的说明
+        ctx = ctx.set_ech_configs(ech_bytes)
+
+    last: Exception | None = None
+    # 第一轮用缓存的 IP，全部失败后清缓存重新解析再试一次：
+    # CF 边缘会轮换，缓存 10 分钟的旧 IP 若已下线，不清缓存会连续失败。
+    for attempt in range(2):
+        ips = resolve_ips(host, cfg)
+        if not ips:
+            raise RuntimeError(f'无法解析 {host} 的地址')
+        for ip in ips:
+            raw: socket.socket | None = None
+            try:
+                # 第 1 步：TCP 三次握手（connect_timeout 是建连超时）
+                raw = socket.create_connection((ip, port), cfg.connect_timeout)
+                raw.settimeout(cfg.connect_timeout)
+
+                # 第 2 步：TLS 握手。server_hostname 就是内层真实域名，
+                # 由于带了 ECH，它会被加密后放进 ClientHello，
+                # 外层只暴露 public_name（cloudflare-ech.com）。
+                tls = ctx.wrap_socket(raw, server_hostname=host)
+
+                # 第 3 步：握手完成后把超时改宽。
+                # 因为后面读响应可能遇到长轮询（服务器故意挂几十秒不回），
+                # 继续用 10 秒的握手超时会把这类请求误杀。
+                tls.settimeout(cfg.read_timeout)
+                log.debug(
+                    '握手成功 %s:%d 外层SNI=%s ALPN=%s',
+                    ip, port, host, tls.selected_alpn_protocol(),
+                )
+                return tls, ip, ctx
+            except (ssl.SSLError, OSError) as e:
+                log.debug('地址 %s 握手失败: %s: %s', ip, type(e).__name__, e)
+                last = e
+                # ★ 握手失败时 socket 不会自动关闭。
+                # 不显式关就会每失败一次漏一个句柄，长时间跑会耗尽。
+                if raw is not None:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                continue
+        if attempt == 0:
+            _ip_cache.pop(host, None)
+            log.debug('%s 的缓存 IP 均失败，清缓存后重新解析', host)
+
+    raise RuntimeError(f'{host} 所有地址均握手失败: {type(last).__name__}: {last}')
+
+
+def ech_effective(tls: ssl.SSLSocket, host: str) -> bool:
+    '''判断 ECH 是否实际生效：证书是否签发给真实 host。
+
+    utls 的 ech_accepted() 在本环境返回 None（不可靠）；改用证书判断——
+    ECH 生效时 CF 返回真实域名（linux.do）的证书，回退时则返回外层
+    public_name（cloudflare-ech.com）的证书。
+    '''
+    try:
+        peer = tls.getpeercert()
+    except (ValueError, OSError):
+        return False
+    if not peer:
+        return False
+    names = set()
+    for item in peer.get('subject', ()):
+        for k, v in item:
+            if k == 'commonName':
+                names.add(str(v).lower())
+    # subjectAltName 每项是 (type, value)，如 ('DNS', 'linux.do')
+    for entry in peer.get('subjectAltName', ()) or ():
+        if isinstance(entry, tuple) and len(entry) == 2:
+            names.add(str(entry[1]).lower())
+    return host.lower() in names
+
+
+def _read_until(sock: ssl.SSLSocket, sep: bytes, limit: int = 1 << 20) -> tuple[bytes, bytes]:
+    buf = b''
+    while sep not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > limit:
+            raise RuntimeError('响应头过大')
+    head, _, rest = buf.partition(sep)
+    return head, rest
+
+
+def _read_exact(sock: ssl.SSLSocket, rest: bytes, n: int) -> bytes:
+    buf = rest
+    while len(buf) < n:
+        chunk = sock.recv(min(65536, n - len(buf)))
+        if not chunk:
+            break
+        buf += chunk
+    return buf[:n]
+
+
+def _decode_body(body: bytes, encoding: str | None) -> bytes:
+    if not encoding:
+        return body
+    enc = encoding.lower()
+    try:
+        if enc == 'gzip':
+            return gzip.decompress(body)
+        if enc == 'deflate':
+            return zlib.decompress(body)
+        if enc == 'br':
+            try:
+                import brotli  # type: ignore[import-not-found]
+
+                return brotli.decompress(body)
+            except ImportError:
+                return body
+    except (OSError, zlib.error):
+        return body
+    return body
+
+
+def _header_val(headers: list[tuple[str, str]], name: str) -> str | None:
+    low = name.lower()
+    for k, v in headers:
+        if k.lower() == low:
+            return v
+    return None
+
+
+def _request_h1(
+    tls: ssl.SSLSocket,
+    ctx: utls.SSLContext,
+    url_host: str,
+    path: str,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+) -> UpstreamResponse:
+    '''HTTP/1.1 请求路径（回退用）。'''
+    try:
+        fp_headers = ctx.http_header_for_fingerprint()
+    except (AttributeError, OSError):
+        fp_headers = {}
+    # HTTP/1.1 头名不区分大小写，统一成小写再合并，
+    # 否则 'User-Agent' 与指纹自带的 'user-agent' 会重复发送两次
+    h1_skip = ('host', 'content-length', 'connection', 'accept-encoding')
+    hdrs: dict[str, str] = {k.lower(): v for k, v in fp_headers.items() if k.lower() not in h1_skip}
+    hdrs.update({'host': url_host, 'connection': 'close', 'accept-encoding': 'identity'})
+    if headers:
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl in h1_skip:
+                continue
+            hdrs[kl] = v
+    if body is not None:
+        hdrs['content-length'] = str(len(body))
+    raw = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in hdrs.items()) + '\r\n'
+    tls.sendall(raw.encode('latin-1') + (body or b''))
+
+    head, rest = _read_until(tls, b'\r\n\r\n')
+    lines = head.decode('latin-1').split('\r\n')
+    if not lines or len(lines[0].split(' ', 2)) < 2:
+        raise RuntimeError(f'非法响应行: {lines[:1]}')
+    parts = lines[0].split(' ', 2)
+    try:
+        status = int(parts[1])
+    except ValueError:
+        # 状态码不是数字 → 响应行本身就不可信，直接报错而不是带着错值往下走
+        raise RuntimeError(f'非法状态码: {lines[0]!r}') from None
+    reason = parts[2] if len(parts) > 2 else ''
+    resp_headers = []
+    for line in lines[1:]:
+        if ':' in line:
+            k, _, v = line.partition(':')
+            resp_headers.append((k.strip(), v.strip()))
+    resp = UpstreamResponse(status=status, reason=reason, headers=resp_headers)
+
+    te = resp.header('Transfer-Encoding')
+    if te and 'chunked' in te.lower():
+        chunks, buf = [], rest
+        while True:
+            while b'\r\n' not in buf:
+                more = tls.recv(65536)
+                if not more:
+                    break
+                buf += more
+            line, _, buf = buf.partition(b'\r\n')
+            try:
+                size = int(line.split(b';')[0], 16)
+            except ValueError:
+                break
+            if size == 0:
+                break
+            data = _read_exact(tls, buf, size + 2)
+            chunks.append(data[:size])
+            buf = data[size + 2 :]
+        raw_body = b''.join(chunks)
+    else:
+        cl = resp.header('Content-Length')
+        if cl and cl.isdigit():
+            raw_body = _read_exact(tls, rest, int(cl))
+        else:
+            buf = rest
+            while True:
+                more = tls.recv(65536)
+                if not more:
+                    break
+                buf += more
+            raw_body = buf
+    decoded = _decode_body(raw_body, resp.header('Content-Encoding'))
+    resp.body = decoded
+    if decoded is not raw_body:
+        resp.headers = [(k, v) for k, v in resp.headers if k.lower() != 'content-encoding']
+    return resp
+
+
+class _Pending:
+    '''一个进行中的 h2 请求（对应一条 stream）。'''
+
+    __slots__ = ('done', 'status', 'headers', 'body_parts', 'error')
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.status = 0
+        self.headers: list[tuple[str, str]] = []
+        self.body_parts: list[bytes] = []
+        self.error: Exception | None = None
+
+
+def _build_h2_headers(
+    ctx: utls.SSLContext,
+    url_host: str,
+    path: str,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+) -> list[tuple[str, str]]:
+    '''拼出 h2 请求头：先让 utls 吐出 Chrome 指纹头，再用真实请求头覆盖。'''
+    try:
+        fp_headers = ctx.http_header_for_fingerprint()
+    except (AttributeError, OSError):
+        fp_headers = {}
+    skip = ('host', 'content-length', 'connection', 'accept-encoding', 'transfer-encoding')
+    hdrs = {k.lower(): v for k, v in fp_headers.items() if k.lower() not in skip}
+    hdrs['accept-encoding'] = 'identity'  # 要明文，避免 br/gzip 解码失败
+    if headers:
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl in skip:
+                continue
+            hdrs[kl] = v
+    if body is not None:
+        hdrs['content-length'] = str(len(body))
+    pseudo = [
+        (':method', method),
+        (':scheme', 'https'),
+        (':authority', url_host),
+        (':path', path),
+    ]
+    return pseudo + list(hdrs.items())
+
+
+class _H2Session:
+    '''一条已经握好手的 h2 连接，上面可以同时跑很多个请求。
+
+    ══════════════════════════════════════════════════════════════
+    【HTTP/2 与 HTTP/1.1 的根本区别】
+    ══════════════════════════════════════════════════════════════
+    HTTP/1.1：一条连接同一时刻只能处理一个请求，第二个要等第一个完成。
+    HTTP/2  ：一条连接里可以并行跑多条“流”(stream)，互不阻塞。
+
+    打个比方：
+      h1 = 一条单车道，车只能一辆一辆过
+      h2 = 一条多车道高速，一次可以并行跑 64 辆车
+
+    ══════════════════════════════════════════════════════════════
+    【为什么要自己实现，而不是用现成的库？】
+    ══════════════════════════════════════════════════════════════
+    因为这条连接是 utls（BoringSSL）建出来的，不是普通 socket。
+    现成的 HTTP 客户端库（requests/httpx）接不上去，
+    所以我们用 h2 这个库自己管帧，自己收发。
+
+    ══════════════════════════════════════════════════════════════
+    【并发模型（本文件最复杂的部分）】
+    ══════════════════════════════════════════════════════════════
+
+        发起请求的线程（可能很多个）
+              │  ① 分配 stream 号，登记到 _pending
+              │  ② 把请求帧写进 socket
+              │  ③ 阻塞等自己的 Event（不动 socket）
+              ↓
+        一条专用读线程（_read_loop）
+              │  唯一一个 recv 的人
+              │  收到数据 → 解码成事件 → 按 stream 号分发给等待者
+              ↓
+        唤醒对应请求的 Event
+
+    关键点：**只能有一个线程读 socket**。
+    如果多个线程各自 recv，收到的数据会互相抢，帧就拆不开了。
+
+    为什么要两个锁？
+      _state_lock → 保护 h2 连接对象和 _pending 表（结构性数据）
+      _send_lock  → 保护 socket 写。因为 socket.sendall 在多线程下
+                    可能交错字节，把 h2 帧拆碎。两个锁分开可以避免
+                    “写的时候把整个连接状态锁住”，减少等待。
+    '''
+
+    # 一条连接最多并行多少条流。超过就新建一条连接。
+    MAX_STREAMS = 64
+    # 空闲多久后就回收（秒）。读线程本身不会因空闲断开连接，
+    # 由连接池根据这个值主动清理，避免白占 socket。
+    IDLE_TIMEOUT = 120.0
+
+    def __init__(
+        self, host: str, tls: ssl.SSLSocket, ip: str, ctx: utls.SSLContext, ech_ok: bool
+    ) -> None:
+        self.host = host
+        self.tls = tls        # 已经握手的 TLS 连接
+        self.ip = ip          # 实际连的 IP（日志用）
+        self.ctx = ctx        # 带 ECH 的上下文（拼请求头时需要它拿指纹头）
+        self.ech_ok = ech_ok  # ECH 是否真的生效（日志用）
+
+        # h2 连接对象：负责把“请求”编码成二进制帧、把收到的帧解码成事件
+        self.conn = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=True, header_encoding='utf-8')
+        )
+
+        self._state_lock = threading.Lock()  # 保护 conn 与 _pending
+        self._send_lock = threading.Lock()   # 串行化 socket 写
+        # 还没有完成的请求：{stream_id: _Pending}
+        self._pending: dict[int, _Pending] = {}
+        self._closed = False
+        self.last_used = time.time()
+
+        # 发客户端连接前言（h2 规定第一步要先发一个 SETTINGS 帧）
+        self.conn.initiate_connection()
+        self._send(self.conn.data_to_send())
+
+        # 启动唯一的读线程。daemon=True：主程序退出时不用专门去等它。
+        threading.Thread(target=self._read_loop, name=f'h2-{host}', daemon=True).start()
+
+    @property
+    def inflight(self) -> int:
+        '''当前有多少个请求正在这条连接上跑。'''
+        return len(self._pending)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def usable(self) -> bool:
+        '''还能不能拿来发新请求。
+
+        三个条件同时满足才行：没关、没满流、没空闲太久。
+        '''
+        return (
+            not self._closed
+            and len(self._pending) < self.MAX_STREAMS
+            and (time.time() - self.last_used) < self.IDLE_TIMEOUT
+        )
+
+    def _send(self, data: bytes) -> None:
+        '''把要发送的帧写进 socket。
+
+        ★ 必须加 _send_lock：如果两个线程同时 sendall，
+        内核可能把两次写入的字节交错，h2 帧就报废了。
+        '''
+        if not data:
+            return  # h2 库在没东西可发时会返回空 bytes
+        with self._send_lock:
+            self.tls.sendall(data)
+
+    def _shutdown_locked(self, reason: str) -> list[_Pending]:
+        '''假定已持有 _state_lock；返回需要唤醒的请求。'''
+        if self._closed:
+            return []
+        self._closed = True
+        pending = list(self._pending.values())
+        self._pending.clear()
+        return pending
+
+    def _shutdown(self, reason: str) -> None:
+        with self._state_lock:
+            pending = self._shutdown_locked(reason)
+        for p in pending:
+            p.error = ConnectionError(f'上游连接已断开: {reason}')
+            p.done.set()
+        try:
+            self.tls.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._shutdown('主动关闭')
+
+    def _dispatch(self, ev: object) -> None:
+        '''处理一个 h2 事件（调用时已持有 _state_lock）。
+
+        ★ 这个函数在**读线程**里跑。这里的任何未捕获异常都会直接
+        从 _read_loop 里冒出去、把整条连接的读线程杀死——
+        后果是同一条连接上所有等待中的请求只能干等超时。
+        所以下面解析状态码时必须自己处理坏数据。
+        '''
+        p = self._pending.get(getattr(ev, 'stream_id', -1))
+        if isinstance(ev, h2.events.ResponseReceived):
+            if p is not None:
+                for name, value in ev.headers:
+                    nm = name.decode('latin-1') if isinstance(name, bytes) else str(name)
+                    val = value.decode('latin-1') if isinstance(value, bytes) else str(value)
+                    if nm == ':status':
+                        try:
+                            p.status = int(val)
+                        except ValueError:
+                            # 服务端（或中间的古怪代理）发了非数字状态码。
+                            # 不能让它把读线程弄崩，只把这个请求判为失败。
+                            self._pending.pop(ev.stream_id, None)
+                            p.error = ConnectionError(f'非法的 HTTP 状态码: {val!r}')
+                            p.done.set()
+                    else:
+                        p.headers.append((nm, val))
+        elif isinstance(ev, h2.events.DataReceived):
+            if p is not None:
+                p.body_parts.append(ev.data)
+            try:
+                self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+            except h2.exceptions.H2Error:
+                pass
+        elif isinstance(ev, h2.events.StreamEnded):
+            if p is not None:
+                self._pending.pop(ev.stream_id, None)
+                p.done.set()
+        elif isinstance(ev, h2.events.StreamReset):
+            if p is not None:
+                self._pending.pop(ev.stream_id, None)
+                p.error = ConnectionError(f'流被重置: {ev.error_code}')
+                p.done.set()
+
+    def _read_loop(self) -> None:
+        reason = '未知原因'
+        try:
+            while True:
+                try:
+                    data = self.tls.recv(65535)
+                except TimeoutError:
+                    # 空闲超时，不是错误：h2 连接可以长时间没数据。
+                    # 如果当成错误关闭，池里的连接每隔 read_timeout 就全废，
+                    # 用户闲置一分钟后每次开页都要重新握手。
+                    continue
+                if not data:
+                    reason = '对端关闭'
+                    break
+                with self._state_lock:
+                    if self._closed:
+                        return
+                    events = self.conn.receive_data(data)
+                    goaway = False
+                    for ev in events:
+                        if isinstance(ev, h2.events.ConnectionTerminated):
+                            goaway = True
+                        else:
+                            self._dispatch(ev)
+                    out = self.conn.data_to_send()
+                if goaway:
+                    reason = '收到 GOAWAY'
+                    break
+                self._send(out)
+        except (OSError, ssl.SSLError) as e:
+            reason = f'读写失败 {type(e).__name__}: {e}'
+        except h2.exceptions.H2Error as e:
+            reason = f'协议错误: {e}'
+        self._shutdown(reason)
+
+    def request(
+        self,
+        url_host: str,
+        path: str,
+        method: str,
+        headers: dict[str, str] | None,
+        body: bytes | None,
+        timeout: float,
+    ) -> UpstreamResponse:
+        '''在这条连接上发一个请求，并等它完成。
+
+        两个阶段：
+          阶段一（持锁）：分配 stream 号、登记、把请求帧放进发送队列
+          阶段二（不持锁）：等自己的 Event 被读线程唤醒
+
+        ★ 阶段二故意不在锁内等。因为等响应可能要几百毫秒，
+          持锁等会把其它想发请求的线程全部堵死（多路复用就白做了）。
+        '''
+        all_headers = _build_h2_headers(self.ctx, url_host, path, method, headers, body)
+        pending = _Pending()
+
+        # ── 阶段一：下发请求 ────────────────────────────────────
+        with self._state_lock:
+            if self._closed:
+                raise ConnectionError('连接已关闭')
+
+            # 向 h2 库要一个还没用过的 stream 号（单数递增：1,3,5...）
+            sid = self.conn.get_next_available_stream_id()
+            self._pending[sid] = pending
+
+            # 发请求头。没有 body 时直接把流标记为结束（end_stream=True）
+            self.conn.send_headers(sid, all_headers, end_stream=not body)
+
+            if body:
+                # ★ h2 规定单个数据帧最大 16384 字节。
+                # 超了会抛 FrameTooLargeError（本项目就踩过这个坑），
+                # 所以必须自己切片，最后一片才标 end_stream。
+                max_frame = self.conn.max_outbound_frame_size
+                for i in range(0, len(body), max_frame):
+                    self.conn.send_data(
+                        sid,
+                        body[i : i + max_frame],
+                        end_stream=(i + max_frame >= len(body)),
+                    )
+
+            # 把这一轮累积的帧一次性拿出来（在锁内取，保证顺序）
+            out = self.conn.data_to_send()
+
+        # 在锁外真正写 socket（写操作有自己的 _send_lock）
+        self._send(out)
+
+        # ── 阶段二：等读线程把结果送回来 ────────────────────────
+        # wait() 返回 False 表示超时
+        if not pending.done.wait(timeout):
+            # 超时后要把登记撤掉，否则读线程以后收到这条流的数据会找不到主
+            with self._state_lock:
+                self._pending.pop(sid, None)
+            raise TimeoutError(f'上游响应超时（{timeout}s）')
+
+        # 连接中途断了，读线程会给每个等待者设置 error
+        if pending.error is not None:
+            raise pending.error
+
+        self.last_used = time.time()
+
+        # 流结束了但没收到状态码（说明对端异常关闭）
+        if not pending.status:
+            raise ConnectionError('HTTP/2 未收到响应')
+
+        # 把分片拼起来，再按需解压
+        resp_body = b''.join(pending.body_parts)
+        resp_headers = pending.headers
+        decoded = _decode_body(resp_body, _header_val(resp_headers, 'content-encoding'))
+
+        # 只有真的解压过（返回的不是同一个对象），才把 content-encoding 头去掉。
+        # 否则浏览器会拿未压缩的内容去解压，直接白屏。
+        if decoded is not resp_body:
+            resp_headers = [(k, v) for k, v in resp_headers if k.lower() != 'content-encoding']
+
+        return UpstreamResponse(
+            status=pending.status,
+            reason=http.client.responses.get(pending.status, ''),
+            headers=resp_headers,
+            body=decoded,
+        )
+
+
+class _H2Pool:
+    '''按域名维护若干条 h2 连接，尽量让请求复用已有连接。
+
+    【为什么需要「池」而不是一条连接】
+    一条连接最多并行 64 条流（MAX_STREAMS）。通常够用，
+    但如果遇到 64 个并发请求同时进来，第 65 个就需要另一条连接。
+    所以每个域名允许最多 4 条连接，用完再新建。
+
+    【单飞（single-flight）是什么意思】
+    预热线程和用户的第一个请求可能同时到达，此时都没连接。
+    如果不加锁，两个线程会各自握手建一条 —— 白做一次 400ms 的握手，
+    其中一条还被丢掉。所以新建连接时用 per-host 锁保证“只建一条，其余等待”。
+    '''
+
+    MAX_SESSIONS_PER_HOST = 4
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        # {域名: [会话, 会话, ...]}
+        self._sessions: dict[str, list[_H2Session]] = {}
+        self._lock = threading.Lock()
+        # 每个域名一把“新建连接”的锁，用于单飞
+        self._new_locks: dict[str, threading.Lock] = {}
+
+    def _new_lock(self, host: str) -> threading.Lock:
+        '''取某域名的建连锁（没有则创建一个）。'''
+        with self._lock:
+            return self._new_locks.setdefault(host, threading.Lock())
+
+    def _pick_locked(self, host: str) -> _H2Session | None:
+        lst = self._sessions.get(host) or []
+        kept: list[_H2Session] = []
+        expired: list[_H2Session] = []
+        now = time.time()
+        for s in lst:
+            if s.closed:
+                continue
+            # 读线程不再因空闲关闭连接，所以这里要主动回收：
+            # 空闲超过阈値且没有在跑的请求，就不要白占 socket 了
+            if s.inflight == 0 and (now - s.last_used) >= s.IDLE_TIMEOUT:
+                expired.append(s)
+                continue
+            kept.append(s)
+        if expired:
+            self._sessions[host] = kept
+            for s in expired:
+                s.close()
+        cands = [s for s in kept if s.usable]
+        if not cands:
+            return None
+        # 选流数最少的，把负载平摊到已有连接上
+        return min(cands, key=lambda s: s.inflight)
+
+    def _new(self, host: str, ech_bytes: bytes | None) -> _H2Session:
+        tls, ip, ctx = open_tls(host, self.cfg, ech_bytes)
+        ech_ok = ech_effective(tls, host)
+        log.debug('新建 h2 会话 %s (%s)', host, ip)
+        return _H2Session(host, tls, ip, ctx, ech_ok)
+
+    def get(self, host: str, ech_bytes: bytes | None) -> _H2Session:
+        with self._lock:
+            sess = self._pick_locked(host)
+            if sess is not None:
+                return sess
+        # 需要新建：用 per-host 锁做单飞。
+        # 否则 6 个并发请求会各自去握手（400ms × 6），这正是首屏慢的原因。
+        with self._new_lock(host):
+            with self._lock:
+                sess = self._pick_locked(host)
+                if sess is not None:
+                    return sess
+                alive = [s for s in (self._sessions.get(host) or []) if not s.closed]
+                if len(alive) >= self.MAX_SESSIONS_PER_HOST:
+                    # 已达上限且都已满流：暂用负载最小的，不再新建
+                    if alive:
+                        return min(alive, key=lambda s: s.inflight)
+            sess = self._new(host, ech_bytes)
+            with self._lock:
+                lst = [s for s in (self._sessions.get(host) or []) if not s.closed]
+                lst.append(sess)
+                self._sessions[host] = lst[-self.MAX_SESSIONS_PER_HOST :]
+            return sess
+
+    def discard(self, sess: _H2Session) -> None:
+        with self._lock:
+            lst = self._sessions.get(sess.host)
+            if lst and sess in lst:
+                lst.remove(sess)
+        sess.close()
+
+
+_pool: _H2Pool | None = None
+_pool_lock = threading.Lock()
+
+
+def _get_pool(cfg: Config) -> _H2Pool:
+    '''取全局会话池（双检锁初始化）。
+
+    预热线程和用户的首个请求可能同时到达，不加锁会各建一个池，
+    其中一个（连同已握手的连接）被默默丢弃。
+    '''
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                _pool = _H2Pool(cfg)
+    return _pool
+
+
+def warm(host: str, cfg: Config, ech_bytes: bytes | None) -> None:
+    '''后台预热一条 h2 会话。
+
+    首次请求的 2 秒里主要花在 DoH 解析 + TCP + ECH 握手。这些不必让
+    用户的第一个页面请求来承担——启动后先在后台做好，用户打开页面时
+    直接命中已有会话。
+    '''
+
+    def _run() -> None:
+        try:
+            _get_pool(cfg).get(host, ech_bytes)
+            log.debug('已预热 %s 的上游连接', host)
+        except Exception as e:  # 预热失败不能影响主流程
+            log.warning('预热 %s 失败，将在实际请求时重试：%s', host, e)
+
+    threading.Thread(target=_run, name=f'warm-{host}', daemon=True).start()
+
+
+def _request_oneshot(
+    url_host: str,
+    path: str,
+    cfg: Config,
+    ech_bytes: bytes | None,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    port: int,
+) -> tuple[UpstreamResponse, str, bool]:
+    '''一次性连接（非默认端口时用；不进池）。'''
+    tls, ip, ctx = open_tls(url_host, cfg, ech_bytes, port)
+    accepted = ech_effective(tls, url_host)
+    try:
+        if tls.selected_alpn_protocol() == 'h2':
+            sess = _H2Session(url_host, tls, ip, ctx, accepted)
+            try:
+                return sess.request(
+                    url_host, path, method, headers, body, cfg.read_timeout
+                ), ip, accepted
+            finally:
+                sess.close()
+        return _request_h1(tls, ctx, url_host, path, method, headers, body), ip, accepted
+    finally:
+        try:
+            tls.close()
+        except OSError:
+            pass
+
+
+def request(
+    url_host: str,
+    path: str,
+    cfg: Config,
+    ech_bytes: bytes | None,
+    method: str = 'GET',
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    port: int = 443,
+) -> tuple[UpstreamResponse, str, bool]:
+    '''发请求：走 h2 会话池（多路复用 + 复用握手）。返回 (响应, IP, ECH 是否生效)。'''
+    if port != 443:
+        return _request_oneshot(url_host, path, cfg, ech_bytes, method, headers, body, port)
+
+    pool = _get_pool(cfg)
+
+    last_err: Exception | None = None
+    for _ in range(3):
+        sess: _H2Session | None = None
+        try:
+            sess = pool.get(url_host, ech_bytes)
+            resp = sess.request(url_host, path, method, headers, body, cfg.read_timeout)
+            return resp, sess.ip, sess.ech_ok
+        except (OSError, ssl.SSLError, h2.exceptions.H2Error) as e:
+            # 会话可能已坏，丢掉它，下一轮换一条
+            last_err = e
+            if sess is not None:
+                pool.discard(sess)
+            continue
+    raise RuntimeError(f'{url_host} 请求失败（重试后仍失败）: {type(last_err).__name__}: {last_err}')

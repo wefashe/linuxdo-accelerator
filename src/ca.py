@@ -1,0 +1,248 @@
+'''本地证书颁发机构（CA） —— 让浏览器相信「我就是 linux.do」。
+
+════════════════════════════════════════════════════════════════════
+【先搞清楚：为什么需要证书？】
+════════════════════════════════════════════════════════════════════
+
+HTTPS 的核心是 TLS 握手。握手时服务器必须拿出一张证书，证明
+「我确实是 linux.do」。浏览器会检查：
+  1. 证书上的域名和我要访问的一致吗？
+  2. 这张证书是不是一个「我信任的机构」签发的？
+
+本程序不可能拿到 linux.do 的真实证书（那只有 CF 有），所以换个思路：
+自己当一个 CA，自己签一张 linux.do 的证书，再让用户把我们的 CA
+装进系统的「受信任根证书」列表。
+
+  用户把我们的 CA 加入信任
+        ↓
+  我们签的 linux.do 证书就被认为是合法的
+        ↓
+  浏览器愿意和本程序完成 TLS 握手
+        ↓
+  本程序能读到明文请求（这才是目的）
+
+════════════════════════════════════════════════════════════════════
+【三级证书结构】
+════════════════════════════════════════════════════════════════════
+
+  根 CA（自签，10 年有效，装进系统信任库）
+    └─ 服务器证书（域名 = linux.do，由上面的根 CA 签发）
+         └─ 发给浏览器，浏览器追到根 CA 就认可
+
+════════════════════════════════════════════════════════════════════
+【安全提醒（很重要）】
+════════════════════════════════════════════════════════════════════
+
+根 CA 的私钥可以签发任意网站的证书。如果它泄露到别人手里，
+对方就能冒充任何 HTTPS 网站。所以：
+  - 私钥只存在本机用户目录（%LOCALAPPDATA%），不要拷贝/分享
+  - 不想用了请用 --uninstall 把它从系统信任库删干净
+'''
+
+from __future__ import annotations
+
+import datetime as dt
+import ipaddress
+import logging
+import os
+import subprocess
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+log = logging.getLogger(__name__)
+
+# 证书与密钥文件名（改名后旧文件不会被复用，会重新生成一套）
+CA_CERT = 'linuxdo-accelerator-ca.crt'
+CA_KEY = 'linuxdo-accelerator-ca.key'
+SERVER_CERT = 'linuxdo-accelerator-server.crt'
+SERVER_KEY = 'linuxdo-accelerator-server.key'
+
+CA_COMMON_NAME = 'LinuxDo Accelerator Local CA'
+CA_ORG = 'LinuxDo Accelerator'
+VALID_DAYS = 3650
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _write_key(path: Path, key: ec.EllipticCurvePrivateKey) -> None:
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+
+def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
+    '''确保根 CA 存在，返回 (证书路径, 私钥路径)。'''
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_path, key_path = cert_dir / CA_CERT, cert_dir / CA_KEY
+    if cert_path.exists() and key_path.exists():
+        return cert_path, key_path
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COMMON_NAME, CA_COMMON_NAME),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, CA_ORG),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(_now() - dt.timedelta(days=1))
+        .not_valid_after(_now() + dt.timedelta(days=VALID_DAYS))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                key_cert_sign=True,
+                crl_sign=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    _write_key(key_path, key)
+    return cert_path, key_path
+
+
+def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None = None) -> tuple[Path, Path]:
+    '''按域名集合签发叶子证书（缺省不为每个请求单独签，域名变了才重签）。'''
+    ca_cert_path, ca_key_path = ensure_ca(cert_dir)
+    cert_path, key_path = cert_dir / SERVER_CERT, cert_dir / SERVER_KEY
+    stamp = cert_dir / '.server-domains'
+    wanted = sorted({d.lower() for d in domains})
+    # CN 用配置里的第一个域名（主域名），而不是排序后的结果，
+    # 否则用户看证书会看到 idcflare.com 而困惑
+    primary = (domains[0] if domains else 'linux.do').lower()
+    stamp_text = '\n'.join([primary, *wanted])
+    if cert_path.exists() and key_path.exists() and stamp.exists():
+        if stamp.read_text('utf-8').strip() == stamp_text:
+            return cert_path, key_path
+
+    ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+    ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+    if not isinstance(ca_key, ec.EllipticCurvePrivateKey):
+        # 不用 assert：-O 下会被移除，且 AssertionError 对用户毫无意义
+        raise ValueError(f'根 CA 私钥类型异常: {type(ca_key).__name__}')
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    san: list[x509.GeneralName] = [x509.DNSName(d) for d in wanted]
+    # 为所有子域也放行（后缀匹配规则下会用到）
+    san += [x509.DNSName(f'*.{d}') for d in wanted]
+    if listen_ip:
+        try:
+            san.append(x509.IPAddress(ipaddress.ip_address(listen_ip)))
+        except ValueError:
+            pass
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, primary)]))
+        .issuer_name(ca_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(_now() - dt.timedelta(days=1))
+        .not_valid_after(_now() + dt.timedelta(days=VALID_DAYS))
+        .add_extension(x509.SubjectAlternativeName(san), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    _write_key(key_path, key)
+    stamp.write_text(stamp_text, 'utf-8')
+    return cert_path, key_path
+
+
+def ca_fingerprint(cert_dir: Path) -> str:
+    '''返回根 CA 的 SHA-256 指纹（供用户核对）。'''
+    cert_path, _ = ensure_ca(cert_dir)
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    return cert.fingerprint(hashes.SHA256()).hex().upper()
+
+
+def _run_certutil(args: list[str]) -> tuple[int, str]:
+    '''调用 certutil 并返回 (退出码, 输出)。'''
+    try:
+        # CREATE_NO_WINDOW：certutil 是控制台程序，若父进程没有控制台
+        # （例如 AllocConsole 失败的回退场景）它就会弹一个黑窗
+        no_window = 0x08000000 if os.name == 'nt' else 0
+        p = subprocess.run(
+            ['certutil', *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=no_window,
+        )
+        return p.returncode, (p.stdout or '') + (p.stderr or '')
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, str(e)
+
+
+def _ca_thumbprint(cert_dir: Path) -> tuple[Path, str]:
+    '''返回 (CA 证书路径, SHA-1 指纹)。certutil 按指纹查找最可靠。'''
+    cert_path, _ = ensure_ca(cert_dir)
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    return cert_path, cert.fingerprint(hashes.SHA1()).hex()
+
+
+def is_ca_trusted(cert_dir: Path) -> bool:
+    '''根 CA 是否已在 Windows「受信任的根证书颁发机构」里。
+
+    不要看 certutil 退出码：实测传入不存在的指纹时它仍返回 0，
+    甚至退回列出别的证书。只有输出里真出现该 SHA-1 才算命中。
+    '''
+    _path, thumb = _ca_thumbprint(cert_dir)
+    _rc, out = _run_certutil(['-store', 'Root', thumb])
+    return thumb.lower() in out.lower()
+
+
+def install_ca(cert_dir: Path) -> bool:
+    '''把根 CA 装进系统信任库（需管理员）。已装则直接返回 True。'''
+    cert_path, _ = ensure_ca(cert_dir)
+    if is_ca_trusted(cert_dir):
+        log.debug('根 CA 已在信任库中，跳过安装')
+        return True
+    rc, out = _run_certutil(['-addstore', '-f', 'Root', str(cert_path)])
+    if rc != 0:
+        log.error('安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        return False
+    log.info('根 CA 已写入系统信任库')
+    return True
+
+
+def uninstall_ca(cert_dir: Path) -> bool:
+    '''从系统信任库删除根 CA（需管理员）。没装也算成功。'''
+    cert_path, thumb = _ca_thumbprint(cert_dir)
+    if not is_ca_trusted(cert_dir):
+        log.debug('根 CA 不在信任库中，无需删除')
+        return True
+    rc, out = _run_certutil(['-delstore', 'Root', thumb])
+    if rc != 0:
+        log.error('删除根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        return False
+    log.info('根 CA 已从系统信任库删除')
+    return True
