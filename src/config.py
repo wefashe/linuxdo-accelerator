@@ -55,30 +55,34 @@ _log_dir_cache: Path | None = None
 
 def data_dir() -> Path:
     r'''持久数据目录：存证书、配置、ECH 缓存。位置固定为
-    %LOCALAPPDATA%\LinuxDo加速器
+    %LOCALAPPDATA%\linuxdo-accelerator
 
     为什么不放 exe 旁边？
-      用户希望"绿色"体验：把 exe 放哪，周围都不留东西。
+      用户希望“绿色”体验：把 exe 放哪，周围都不留东西。
     为什么不放临时目录？
       ★ 关键：证书**必须持久**。
       如果每次启动都生成一套新 CA，系统信任库里那个旧的 CA 就对不上了，
-      浏览器会报"证书不受信任"，用户每次开都得重新装一次证书。
+      浏览器会报“证书不受信任”，用户每次开都得重新装一次证书。
       CA 的私钥丢了更麻烦——已安装的证书等于作废。
 
     %LOCALAPPDATA% 是当前用户私有目录，其他用户默认读不到，
     比放在共享目录里存放私钥更安全。
+
+    为什么目录名用英文（不用中文）：
+      中文路径在很多地方会出问题——命令行引用必须加引号、
+      部分脚本/工具不会正确处理编码、上传到某些服务时会乱码。
     '''
     global _data_dir_cache
     if _data_dir_cache is not None:
         return _data_dir_cache
-    root = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'LinuxDo加速器'
+    root = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'linuxdo-accelerator'
     root.mkdir(parents=True, exist_ok=True)
     _data_dir_cache = root
     return root
 
 
 def log_dir() -> Path:
-    r'''日志目录：%TEMP%\LinuxDo加速器\logs
+    r'''日志目录：%TEMP%\linuxdo-accelerator\logs
 
     日志只用来排错，没有长期保留的价值，所以放临时区，
     不占用用户的持久空间（系统清理临时文件时一起清掉也无所谓）。
@@ -88,7 +92,7 @@ def log_dir() -> Path:
         return _log_dir_cache
     # resolve() 把 Windows 的 8.3 短名（形如 WENFS3~1）还原成完整用户名，
     # 否则日志里打出来的路径用户根本没法直接复制粘贴打开。
-    base = Path(os.environ.get('TEMP') or tempfile.gettempdir()).resolve() / 'LinuxDo加速器'
+    base = Path(os.environ.get('TEMP') or tempfile.gettempdir()).resolve() / 'linuxdo-accelerator'
     d = base / 'logs'
     d.mkdir(parents=True, exist_ok=True)
     _log_dir_cache = d

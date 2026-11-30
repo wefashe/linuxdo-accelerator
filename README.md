@@ -82,7 +82,7 @@ uv pip install pyinstaller
 这样双击时不会出现「非管理员窗口闪一下 → UAC → 又一个窗口」。
 
 产物在 `dist\LinuxDo加速器.exe`。控制台窗口是主要反馈渠道；
-完整日志另外写到 `%TEMP%\LinuxDo加速器\logs\accelerator.log`（UTF-8，单文件 2MB 自动轮转，保留 3 份）。
+完整日志另外写到 `%TEMP%\linuxdo-accelerator\logs\accelerator.log`（UTF-8，单文件 2MB 自动轮转，保留 3 份）。
 
 两路日志刻意不同：
 
@@ -209,8 +209,8 @@ linuxdo-accelerator/
 
 | 内容 | 位置 | 为什么 |
 | --- | --- | --- |
-| 根 CA、服务器证书、配置、ECH 缓存 | `%LOCALAPPDATA%\LinuxDo加速器\` | CA 必须持久：每次启动重新生成的话，系统信任库里的旧 CA 就对不上，浏览器会报证书错误 |
-| 日志 | `%TEMP%\LinuxDo加速器\logs\` | 只用于排错，不必长期保留 |
+| 根 CA、服务器证书、配置、ECH 缓存 | `%LOCALAPPDATA%\linuxdo-accelerator\` | CA 必须持久：每次启动重新生成的话，系统信任库里的旧 CA 就对不上，浏览器会报证书错误 |
+| 日志 | `%TEMP%\linuxdo-accelerator\logs\` | 只用于排错，不必长期保留 |
 
 所以把 exe 放到任何目录都不会在它旁边生成文件。想彻底清干净，删这两个目录 +
 从系统信任库移除证书即可（或跑 `--uninstall`）。
@@ -317,12 +317,12 @@ GitHub 的 A 记录少，且不同 IP 可达性差异极大（实测 `140.82.112
 
 - 根证书装的是**本机私有 CA**，不对任何第三方站点生效；
 - 浏览器如果开了「安全 DNS（DoH）」，会**绕过 hosts** 导致失效，需要关掉；
-- Firefox 用自己的证书库，需要单独导入 `%LOCALAPPDATA%\LinuxDo加速器\certs\linuxdo-accelerator-ca.crt`。
+- Firefox 用自己的证书库，需要单独导入 `%LOCALAPPDATA%\linuxdo-accelerator\certs\linuxdo-accelerator-ca.crt`。
 
 ## 交付给别人的方式
 
-把 `LinuxDo加速器.exe` 单独发给对方即可。首次双击会在 `%LOCALAPPDATA%\LinuxDo加速器\` 生成证书与配置，
-日志写在 `%TEMP%\LinuxDo加速器\logs\`——**exe 旁边不会生成任何文件**。
+把 `LinuxDo加速器.exe` 单独发给对方即可。首次双击会在 `%LOCALAPPDATA%\linuxdo-accelerator\` 生成证书与配置，
+日志写在 `%TEMP%\linuxdo-accelerator\logs\`——**exe 旁边不会生成任何文件**。
 
 ## 与原项目的两点差异
 

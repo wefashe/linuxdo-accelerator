@@ -904,3 +904,7 @@ def serve(
         log.info('收到 Ctrl+C，停止代理')
     finally:
         srv.close()
+        # 兵底：清理控制通道的临时文件（control.token / control.port）。
+        # 正常情况下 handler 里的 on_close 已清过（幂等）；这里覆盖
+        # 「serve 因其他原因返回」的情况，避免留下指向已死实例的文件。
+        instance.cleanup_files()

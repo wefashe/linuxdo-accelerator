@@ -160,8 +160,12 @@ def cmd_start(a: argparse.Namespace) -> int:
 
     # ★ 必须建立控制通道。
     # 否则这个实例会变成一个“占了互斥体、却没人能停掉”的僵尸。
-    # 命令行模式不改 hosts，所以退出时不需要额外还原，直接 os._exit 即可。
+    # 命令行模式不改 hosts，所以退出时不需要还原 hosts；
+    # 但要删掉控制通道的临时文件（control.token / control.port）。
+    # ★ 这里必须显式调，不能靠 proxy.serve 的 finally：
+    #   os._exit 会直接结束进程，跳过所有 finally。
     def _on_stop() -> None:
+        instance.cleanup_files()
         os._exit(0)
 
     if instance.serve_control(cfg, _on_stop) is None:
