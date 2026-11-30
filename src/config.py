@@ -248,11 +248,13 @@ class Config:
     # 本工具只处理这些站点，其余流量完全不碰。
     # 用“后缀匹配”：填 linux.do 也能覆盖 www.linux.do 这类子域。
     #
-    # 【两种加速原理共存】
+    # 【三种加速原理共存】
     # ① linux.do / idcflare.com：在 Cloudflare 上，有 ECH
     #    → 走 ECH 加密隧道（伪装 SNI）
     # ② GitHub 系：没有 ECH（托管在 Fastly），但实测**只被 DNS 污染，
     #    SNI 没被封**，所以只需先用 DoH 拿到真实 IP，再用明文 SNI 直连。
+    # ③ raw.githubusercontent.com：既无 ECH、SNI 又被封，直连必失败，
+    #    所以在转发前把 URL 重写到 jsDelivr 镜像（见 proxy._rewrite_mirror）。
     #
     # 域名用后缀匹配，所以 githubusercontent.com 一条就覆盖了
     # avatars / objects / user-images / camo 等所有子域。

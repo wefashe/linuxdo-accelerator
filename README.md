@@ -68,7 +68,7 @@ uv sync
 uv pip install pyinstaller
 .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed `
     --paths src --icon assets/icon.ico --version-file version_info.txt `
-    --name "LinuxDo加速器" --collect-all utls --hidden-import toggle main.py
+    --name "LinuxDo加速器" --collect-all utls --hidden-import toggle --hidden-import instance main.py
 ```
 
 `--paths src` 是必需的：源码平铺在 `src/` 下（不是包），PyInstaller
@@ -89,7 +89,7 @@ uv pip install pyinstaller
 **控制台**（用户看）—— 一行一个请求，只到 INFO：
 
 ```
-14:23:08  接管域名：linux.do, idcflare.com
+14:23:08  接管域名：linux.do, idcflare.com, github.com, githubusercontent.com, githubassets.com
 14:23:08  正在监听：127.211.73.84:443
 14:23:08  已就绪，现在可以访问 https://linux.do
 14:23:11  [200] GET  /                        0.43s   503.0 KB
@@ -196,7 +196,7 @@ linuxdo-accelerator/
 ├─ src/                     ← 源码（平铺，不是包）
 │  ├─ cli.py  config.py  doh.py  ech.py
 │  ├─ ca.py   hosts.py   transport.py  proxy.py
-│  └─ toggle.py  elevate.py  notice.py
+│  └─ toggle.py  elevate.py  notice.py  instance.py
 ├─ assets/icon.ico
 ├─ dist/                    ← 打包产物（不入库）
 ├─ main.py                  ← 入口（把 src/ 挂到 sys.path）
@@ -228,16 +228,17 @@ linuxdo-accelerator/
 | `transport.py` | utls(BoringSSL) 带 ECH 建连 + HTTP/2 多路复用会话池 |
 | `ca.py` | 本地根 CA、域名证书签发、系统信任库安装/卸载 |
 | `hosts.py` | hosts 写入与还原 |
-| `proxy.py` | 本地 TLS 终结代理（h2 与 h1 双栈，按 ALPN 分流） |
-| `toggle.py` | 双击开/关、单实例控制端口、一键还原 |
+| `proxy.py` | 本地 TLS 终结代理（h2 与 h1 双栈，按 ALPN 分流）|
+| `instance.py` | 单实例保证（命名互斥体）+ 控制通道（令牌、启动/停止协商）|
+| `toggle.py` | 双击开/关、一键还原 |
 | `elevate.py` | UAC 提权自我重启 |
 | `notice.py` | 提示弹窗 + 按需创建控制台（windowed 下 AllocConsole） |
 | `cli.py` | 命令行入口 |
 | `main.py` | 程序入口（无参数 = 开关） |
 
-## 两类加速原理
+## 三种加速原理
 
-本工具同时支持两种完全不同的情况：
+本工具同时支持三种完全不同的情况：
 
 ### ① Cloudflare + ECH：加密隧道（linux.do）
 
@@ -296,10 +297,11 @@ GitHub 的 A 记录少，且不同 IP 可达性差异极大（实测 `140.82.112
 
 ## 使用前提（很重要）
 
-这个工具**不是通用梯子**。它只能处理两类域名：
+这个工具**不是通用梯子**。它只能处理三类域名：
 
 1. 在 Cloudflare 上且启用了 **ECH** → 走加密隧道
 2. 只被 **DNS 污染**、SNI 未封 → 走真实 IP 直连
+3. 上述两者都不满足但有可用镜像 → 走 URL 重写
 
 现实里：
 
@@ -334,7 +336,7 @@ GitHub 的 A 记录少，且不同 IP 可达性差异极大（实测 `140.82.112
 
 ## 依赖
 
-`utls`（BoringSSL 绑定，必须——CPython 3.12 的 `ssl` 不支持 ECH）、`dnspython`、`cryptography`。
+`utls`（BoringSSL 绑定，必须——CPython 3.12 的 `ssl` 不支持 ECH）、`h2`（HTTP/2 客户端与服务端）、`cryptography`（签发证书）。
 
 > 注意：`utls.SSLContext.set_ech_configs()` 是**非变异方法**，会返回一个新的 context。
 > 写成 `ctx.set_ech_configs(x)` 而不用返回值，ECH 不会生效（只会发 GREASE 占位）。
