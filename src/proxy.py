@@ -507,7 +507,7 @@ def _pool_key(host: str, cfg: config.Config) -> str:
     '''
     matches = [d for d in cfg.proxy_domains if host == d or host.endswith('.' + d)]
     # 未匹配的 host（扫描器 / 畸形请求）共用一个兜底池，
-    # 否则每个未知 host 都会新建一个 16 worker 的池。
+    # 否则每个未知 host 都会新建一个池（每个池都常驻线程）。
     return min(matches, key=len) if matches else '(other)'
 
 
@@ -868,7 +868,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         window_event.set()
                 _queue_locked()
             # ★ 提交必须在锁外：_pool_for 首次遇到某个域名族时要创建池
-            #   （启动 16 个线程），在 state_lock 里做会卡住读线程。
+            #   （启动一池线程），在 state_lock 里做会卡住读线程。
             for args in to_submit:
                 _pool_for(args[3], cfg).submit(_forward, *args)
     except h2.exceptions.H2Error as e:

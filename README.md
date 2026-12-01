@@ -102,7 +102,7 @@ uv add --dev pyinstaller
 **控制台**（用户看）—— 一行一个请求，只到 INFO：
 
 ```
-14:23:08  接管域名：linux.do, idcflare.com, github.com, githubusercontent.com, githubassets.com
+14:23:08  接管域名：linux.do, connect.linux.do, ...（配置里的全部域名，含常用子域）..., githubassets.com
 14:23:08  正在监听：127.211.73.84:443
 14:23:08  已就绪，现在可以访问 https://linux.do
 14:23:11  [200] GET  /                        0.43s   503.0 KB
