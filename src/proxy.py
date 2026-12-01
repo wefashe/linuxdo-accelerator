@@ -69,6 +69,7 @@ import h2.exceptions
 
 import ca
 import config
+import doh
 import instance
 import transport
 
@@ -945,14 +946,30 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
 
 
 def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
-    '''启动后预先解析并握手，早于用户打开页面完成。'''
-    for host in cfg.proxy_domains[:2]:
+    '''启动后预热所有**能真正解析出地址**的接管域名。
+
+    本函数自己跑在 serve() 起的线程里，逐个域名串行处理；
+    transport.warm 内部会开线程做握手，所以握手是并发的。
+    为什么不再给每个域名单开线程：DoH 查询本来就按 endpoint 串行
+    （单连接），并发线程并不能提速，只会多 5 个短命线程。
+
+    先查 A 记录还有一个作用：githubusercontent.com / githubassets.com
+    这类只是**后缀规则**，本身没有 A 记录，硬预热会被系统 DNS 的
+    污染 IP 带偏，报一个没意义的证书错误。
+    '''
+    for host in cfg.proxy_domains:
         try:
+            ips = doh.addresses(host, cfg.doh_endpoints)
+            if not ips:
+                log.debug('跳过预热 %s：DoH 无 A 记录（可能只是后缀规则）', host)
+                continue
+            # 把探测结果交给 resolve_ips：既不再查 DoH，又保留系统 DNS 补候选
+            transport.resolve_ips(host, cfg, known=ips)
             raw, _src = provider.get(host)
             transport.warm(host, cfg, raw)
-        except Exception as e:
-            log.warning('预热 %s 失败，将在实际请求时重试：%s', host, e)
-            log.debug('预热失败详情', exc_info=True)
+        except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
+            # 预热是尽力而为：失败不报 WARNING，实际请求时会再试一次
+            log.debug('预热 %s 失败（将在实际请求时重试）：%s', host, e)
 
 
 def serve(

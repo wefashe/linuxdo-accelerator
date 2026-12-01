@@ -38,11 +38,12 @@ DNS 除了能查 IP（A 记录），还能查一种叫 HTTPS 的记录（类型�
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import struct
-import urllib.error
-import urllib.request
+import threading
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 # DoH 规定请求/响应都用这个 MIME 类型，表示「内容是二进制 DNS 报文」。
 DNS_MESSAGE = 'application/dns-message'
@@ -303,28 +304,92 @@ def parse_https(rdata: bytes) -> HttpsRecord:
     return rec
 
 
+# ── DoH 连接池 ────────────────────────────────────────────────
+# urllib 每次查询都重新握手；这里按 endpoint 复用 HTTPSConnection。
+# HTTP/1.1 一条连接同一时刻只能跑一个请求，所以每个 endpoint 配一把锁
+# 串行化。DoH 结果是缓存的，查询本身低频，串行不会成为瓶颈。
+_conns: dict[str, http.client.HTTPSConnection] = {}
+_conn_locks: dict[str, threading.Lock] = {}
+_conns_lock = threading.Lock()
+
+
+def _endpoint_lock(endpoint: str) -> threading.Lock:
+    with _conns_lock:
+        return _conn_locks.setdefault(endpoint, threading.Lock())
+
+
+def _get_conn(endpoint: str) -> http.client.HTTPSConnection:
+    with _conns_lock:
+        conn = _conns.get(endpoint)
+        if conn is None:
+            parts = urlsplit(endpoint)
+            host = parts.hostname
+            if not host:
+                # 配置写错（少了 host）时立即报错，不要等到握手才炸
+                raise ValueError(f'非法的 DoH 端点: {endpoint!r}')
+            conn = http.client.HTTPSConnection(
+                host, parts.port or 443, timeout=TIMEOUT
+            )
+            _conns[endpoint] = conn
+        return conn
+
+
+def _drop_conn(endpoint: str) -> None:
+    with _conns_lock:
+        conn = _conns.pop(endpoint, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _post_once(conn: http.client.HTTPSConnection, endpoint: str, body: bytes) -> bytes:
+    parts = urlsplit(endpoint)
+    path = parts.path or '/'
+    if parts.query:
+        path = f'{path}?{parts.query}'
+    conn.request(
+        'POST',
+        path,
+        body=body,
+        headers={'Content-Type': DNS_MESSAGE, 'Accept': DNS_MESSAGE},
+    )
+    resp = conn.getresponse()
+    data = resp.read()
+    if resp.status != 200:
+        raise RuntimeError(f'DoH 返回 HTTP {resp.status}')
+    return data
+
+
 def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
     '''向**一个** DoH 服务器发一次查询，返回原始响应字节。
 
     这一层只负责"发出去、收回来"，不判断内容对不对。
     失败时直接抛异常，由上面的 query_first 决定要不要换下一个服务器。
 
-    参数：
-      endpoint 形如 'https://dns.example.com/query-dns'
-      name     要查的域名，如 'linux.do'
-      qtype    查什么类型的记录
+    ★ 连接按 endpoint 复用（之前用 urllib，每次查询都重新 TLS 握手，
+      实测占掉查询耗时的一大半）。空闲连接可能已被服务端关掉，
+      所以失败时丢弃连接并重试一次（新连接）。
     '''
-    req = urllib.request.Request(
-        endpoint,
-        # data 不为空 → 自动变成 POST 请求；DNS 报文的正文就放这里
-        data=build_query(name, qtype),
-        # 告诉服务器：我发的是二进制 DNS 报文，也希望你回同样格式
-        headers={'Content-Type': DNS_MESSAGE, 'Accept': DNS_MESSAGE},
-        method='POST',
-    )
-    # with 语句保证响应对象用完自动关闭（否则连接会泄漏）
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read()
+    body = build_query(name, qtype)
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            with _endpoint_lock(endpoint):
+                return _post_once(_get_conn(endpoint), endpoint, body)
+        except TimeoutError:
+            # ★ 超时说明端点本身不可用（限流/掉线），重试只会再等一个
+            #   TIMEOUT，把用户等待翻倍。直接失败，交给上层回退。
+            _drop_conn(endpoint)
+            raise
+        except (http.client.HTTPException, OSError) as e:
+            # 连接类错误（空闲连接被服务端关掉等）：丢弃后重试一次
+            last = e
+            _drop_conn(endpoint)
+    if last is not None:
+        raise last
+    raise RuntimeError('DoH 查询失败')
 
 
 def query_first(name: str, endpoints: list[str], qtype: int = TYPE_HTTPS) -> tuple[bytes, str]:
@@ -341,7 +406,7 @@ def query_first(name: str, endpoints: list[str], qtype: int = TYPE_HTTPS) -> tup
     for ep in endpoints:
         try:
             return query(ep, name, qtype), ep
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
             # 记下这个服务器的失败原因，继续试下一个
             errors.append(f'{ep}: {type(e).__name__}: {e}')
     raise RuntimeError('所有 DoH 端点均失败 ->\n  ' + '\n  '.join(errors))

@@ -159,7 +159,7 @@ def _base_context(cfg: Config) -> utls.SSLContext:
     return ctx
 
 
-def resolve_ips(host: str, cfg: Config) -> list[str]:
+def resolve_ips(host: str, cfg: Config, known: list[str] | None = None) -> list[str]:
     '''查域名的真实 IP（带进程内缓存）。
 
     【为什么要自己解析，而不是让系统去连？】
@@ -172,20 +172,27 @@ def resolve_ips(host: str, cfg: Config) -> list[str]:
     打在同一台边缘节点上（同一个 ray id），否则判定 token 无效。
     缓存 10 分钟就能保证“这一小段时间内都连同一批 IP”，
     不会自己在挑战过程中把同一个会话打到不同节点上。
+
+    known 用于预热：调用方已经用 DoH 查过一次 A 记录（为了判断该域名
+    是否只是后缀规则），传进来就不再重复查询，但仍会做「候选太少时
+    用系统 DNS 补」那一步，不牺牲候选多样性。
     '''
-    now = time.time()
-    cached = _ip_cache.get(host)
-    if cached and now - cached[0] < _IP_CACHE_TTL:
-        log.debug('IP 缓存命中 %s -> %s', host, cached[1])
-        return cached[1]
-    ips = _resolve_ips_fresh(host, cfg)
+    if known is None:
+        now = time.time()
+        cached = _ip_cache.get(host)
+        if cached and now - cached[0] < _IP_CACHE_TTL:
+            log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+            return cached[1]
+    ips = _resolve_ips_fresh(host, cfg, known)
     if ips:
-        _ip_cache[host] = (now, ips)
+        _ip_cache[host] = (time.time(), ips)
     return ips
 
 
-def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
-    '''多源解析：DoH A 记录 + HTTPS RR 的 ipv4hint + 系统 DNS 兜底。
+def _resolve_ips_fresh(
+    host: str, cfg: Config, known: list[str] | None = None
+) -> list[str]:
+    '''多源解析：DoH A 记录 + 系统 DNS 兜底。
 
     【为什么要合并多个来源？】
     有些域名的 A 记录很少，而不同 IP 的可达性差异很大。
@@ -201,11 +208,14 @@ def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
                 ips.append(ip)
 
     t_a = time.time()
-    # ① DoH A 记录（最可靠，不受污染）
-    try:
-        _add(doh.addresses(host, cfg.doh_endpoints))
-    except (RuntimeError, OSError, ValueError) as e:
-        log.debug('DoH A 记录解析 %s 失败: %s', host, e)
+    # ① DoH A 记录（最可靠，不受污染）；known 由预热传入时跳过重复查询
+    if known is not None:
+        _add(known)
+    else:
+        try:
+            _add(doh.addresses(host, cfg.doh_endpoints))
+        except (RuntimeError, OSError, ValueError) as e:
+            log.debug('DoH A 记录解析 %s 失败: %s', host, e)
 
     # ② 不再单独查 HTTPS RR 的 ipv4hint。
     #    EchProvider 为了拿 ECH 配置已经查过同一条 RR（结果缓存 1 小时），
