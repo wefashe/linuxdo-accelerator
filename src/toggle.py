@@ -26,6 +26,7 @@ import proxy
 
 log = logging.getLogger(__name__)
 
+
 # ---------------------------------------------------------------- 开 / 关
 
 
@@ -73,75 +74,141 @@ def _open_browser(url: str) -> None:
     log.warning('无法自动打开浏览器，请手动访问 %s', url)
 
 
-def _tail_and_wait(cfg: config.Config) -> int:
+def _tail_and_wait(cfg: config.Config, start_offset: int = 0) -> int:
     '''开发场景提权后：父进程实时把子进程日志显示到当前终端。
 
     背景：提权必须用 ShellExecuteW(runas) 拉起**新进程**，新进程的
     stdout 回不到当前终端（进程隔离），它只能把日志写文件。
-    父进程在这里盯日志文件，把新增内容打印出来，模拟“前台运行”。
+    父进程在这里盯日志文件，把新增内容原样打印出来，模拟“前台运行”。
+
+    ★ 这里**不做任何格式改写**：开发模式下用户要的就是完整详细日志
+      （带时间戳、级别、模块行号、线程名），方便排查问题。
+      与之配套，父进程自己的日志也要切到相同格式
+      （config.configure_logging(detailed_console=True)，在 toggle 里调用），
+      否则同一屏里会混着详细和简短两种风格。
+      双击 exe 那条路径不走这里，它用简短格式给普通用户看。
+
+    start_offset：调用方在提权**之前**记下的日志文件字节数。
+    从该位置往后读，既跳过上一次运行留下的旧日志，
+    又不会像 seek(0, 2) 那样把子进程启动阶段的记录一并跳过。
 
     Ctrl+C 时通知子进程停止（走控制端口），父进程自己退出。
     '''
     log_path = config.log_dir() / 'accelerator.log'
-    log.info('已提权启动，正在显示后台日志（按 Ctrl+C 停止）…')
+
+    def write_out(text: str) -> bool:
+        '''写控制台。返回 False 表示终端已关闭，调用方应静默收尾。'''
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return True
+        except (ValueError, OSError):
+            # VS Code 终端被关掉、管道断了——这不是错误，安静退出即可
+            return False
+
+    def detail_line(level: str, module: str, msg: str) -> str:
+        '''按日志文件的格式拼一行，供父进程直接写终端。
+
+        为什么不直接用 log.xxx：
+          log 会把同一条写进日志文件，而我们都正在 tail 那个文件，
+          用户会看到同一句出现两次。
+        行号留空占位（父进程这里没有有意义的行号），其余字段与文件一致。
+        '''
+        now = time.time()
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+        ms = int((now % 1) * 1000)
+        return f'{stamp}.{ms:03d} {level:<7} [{module}] (MainThread) {msg}\n'
+
+    if not write_out(detail_line('INFO', 'toggle', '已提权启动，正在显示后台日志（按 Ctrl+C 停止）…')):
+        # 终端都没了，没有 tail 的意义；顺手停掉子进程，别留孤儿
+        instance.send_stop(cfg)
+        return 0
 
     f = None
+    # 用 bytes 累积：文本模式下 f.tell() 返回的是解码器内部位置，
+    # 不保证等于字节偏移，拿它和 os.path.getsize() 比较可能误判轮转；
+    # 而且按 \n 切分时如果多字节字符正好跨在缓冲边界上，解码会破损。
+    # 二进制读 + 只按 b'\n' 切分，两个问题都没有。
+    pending = b''
     started_at = time.time()
     ever_alive = False
-    last_alive = time.time()
+    last_alive = started_at
+    last_probe = 0.0
+    PROBE_INTERVAL = 1.0  # 存活探测间隔（秒）
+
     try:
         while True:
-            # 子进程退出判定，分两种情况：
-            #   ① 曾经就绪过 → 之后控制端口连续不可达 2 秒就算退出。
-            #      控制端口是本地回环连接，没有网络抖动，连不上基本就是
-            #      进程已退出（或正在退出），给 2 秒绰绰有余。
-            #      刚启动那几秒控制端口还没就绪，不能误判。
-            #   ② 从未就绪 → 启动失败（如端口被占），30 秒后放弃等待。
-            #
-            # ★ 这段必须放在循环最前，不能只在 readline 分支里：
-            #   否则日志文件一直打不开时，open 失败的 continue 会跳过这里，
-            #   父进程就永远退不出去。
-            if instance.is_running(cfg):
-                ever_alive = True
-                last_alive = time.time()
-            elif ever_alive and time.time() - last_alive > 2:
-                break
-            elif not ever_alive and time.time() - started_at > 30:
-                break
+            now = time.time()
 
-            # 日志文件可能还没出现（子进程刚启动），等它被创建
+            # ── 子进程存活判定（降频到 1 秒一次）──
+            # ★ 必须降频：探测要建一条 TCP 连接，而读循环在日志刷屏时
+            #   一秒能转几千圈，每圈都探一次会把控制端口和 CPU 一起拖垮。
+            if now - last_probe >= PROBE_INTERVAL:
+                last_probe = now
+                if instance.is_running(cfg):
+                    ever_alive = True
+                    last_alive = now
+                elif ever_alive and now - last_alive > 2:
+                    break   # 就绪过又连续 2 秒连不上 → 已退出
+                elif not ever_alive and now - started_at > 30:
+                    break   # 从未就绪 → 启动失败（如端口被占），不再等
+
+            # ── 打开日志文件 ──
             if f is None:
                 try:
-                    f = open(log_path, encoding='utf-8', errors='replace')
-                    f.seek(0, 2)  # 只读新内容，旧日志不重复回放
+                    f = open(log_path, 'rb')
+                    size = os.path.getsize(log_path)
+                    # start_offset 超过当前大小 → 说明日志轮转过，从头读新文件
+                    pos = start_offset if start_offset <= size else 0
+                    f.seek(pos)
+                    start_offset = pos
                 except OSError:
                     f = None
                     time.sleep(0.2)
                     continue
 
-            line = f.readline()
-            if line:
-                # 直接写 stdout，不走 logging：否则又会写回日志文件形成循环
-                sys.stdout.write(line)
-                sys.stdout.flush()
-            else:
-                # 处理 RotatingFileHandler 的轮转：文件被改名后，旧句柄
-                # 指向已归档文件，读不到新内容，需要重新打开。
-                try:
-                    if f.tell() > os.path.getsize(log_path):
-                        f.close()
-                        f = None
-                        continue
-                except OSError:
-                    try:
-                        f.close()
-                    except OSError:
-                        pass
+            # ── 把当前可读的内容一次读干净 ──
+            drained = False
+            while True:
+                chunk = f.readline()
+                if not chunk:
+                    break
+                drained = True
+                pending += chunk
+                # ★ 只输出完整的行：日志是块缓冲写盘，可能读到半行，
+                #   直接输出会把一行劈成两截显示在屏幕上。
+                while b'\n' in pending:
+                    raw, pending = pending.split(b'\n', 1)
+                    if not write_out(raw.decode('utf-8', 'replace') + '\n'):
+                        # 终端已关闭：顺手把子进程停掉，别留一个
+                        # 占着 443 和 hosts、用户却以为已经关掉的实例
+                        instance.send_stop(cfg)
+                        return 0
+                if len(pending) > 1_000_000:   # 异常超长行保护
+                    pending = b''
+
+            # ── 日志轮转检测：句柄位置超过文件大小说明被换掉了 ──
+            try:
+                # 二进制模式，tell() 就是字节偏移，可与文件大小直接比较
+                if f.tell() > os.path.getsize(log_path):
+                    f.close()
                     f = None
+                    pending = b''
                     continue
-                time.sleep(0.2)
+            except OSError:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                f = None
+                pending = b''
+                continue
+
+            if not drained:
+                time.sleep(0.1)
+
     except KeyboardInterrupt:
-        log.info('正在停止后台加速…')
+        write_out(detail_line('INFO', 'toggle', '正在停止后台加速…'))
         instance.send_stop(cfg)
         return 130
     finally:
@@ -335,16 +402,39 @@ def toggle(cfg: config.Config) -> int:
         return stop(cfg, need_admin=True)
 
     if not elevate.is_admin():
-        if notice.has_output():
-            # ★ 开发场景（终端 / VS Code / IDE）：提权，但不让子进程开黑窗。
-            # 提权用 ShellExecuteW(runas) 拉起新进程，新进程 stdout 不连当前
-            # 终端，若让它 AllocConsole 就会弹一个黑窗（用户抱怨过的现象）。
-            # 所以给子进程传 --quiet：它只写日志文件、不开窗，父进程在这里
-            # tail 日志文件把内容显示到当前终端，体验上等价于“前台运行”。
+        if notice.is_dev_run():
+            # ★ 开发 / 终端场景（源码运行，或 cmd 里跑 exe）：提权但不要让子进程开黑窗。
+            # 提权用 ShellExecuteW(runas) 拉起的是**独立新进程**，它的输出
+            # 回不到当前终端，若让它 AllocConsole 就会另弹一个黑窗。
+            # 所以给子进程传 --quiet：只写日志文件、不开窗；父进程留在这里
+            # tail 日志文件，把新增内容按控制台格式显示到当前终端。
+            notice.disable_popups()  # 父进程 tail 展示，不弹窗抢焦点
+            # ★ 开发模式下把控制台日志切成详细格式，与 tail 出来的文件日志一致。
+            #   否则同一屏里父进程的「简短」与子进程的「详细」混在一起，很割裂。
+            #   sys.stderr 在终端 / VS Code 里都是可用的；若为 None 就用 stdout。
+            config.configure_logging(
+                config.is_verbose(),
+                console_stream=sys.stderr or sys.stdout,
+                detailed_console=True,
+            )
+
+            # ★ 先记下当前日志大小，作为 tail 的起点。
+            # 这样：
+            #   - 上次运行留下的旧日志不会被重放
+            #   - 子进程从启动开始写的内容（装证书 / 改 hosts / 监听）全部能看到
+            # 若直接 seek(0, 2) 到末尾，子进程写得快时启动阶段就会整个丢失。
+            log_path = config.log_dir() / 'accelerator.log'
+            try:
+                start_offset = log_path.stat().st_size
+            except OSError:
+                start_offset = 0
+
             if not elevate.relaunch_as_admin(['--quiet']):
                 notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
                 return 1
-            return _tail_and_wait(cfg)
+            return _tail_and_wait(cfg, start_offset)
+        # 双击 exe：无控制台，让子进程自己 AllocConsole 开一个窗口，
+        # 用户能看到进度，关闭窗口即停止并还原。
         if not elevate.relaunch_as_admin([]):
             notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
             return 1

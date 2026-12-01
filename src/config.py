@@ -117,7 +117,11 @@ def is_verbose() -> bool:
     return _verbose
 
 
-def configure_logging(verbose: bool = False, console_stream=None) -> None:
+def configure_logging(
+    verbose: bool = False,
+    console_stream=None,
+    detailed_console: bool = False,
+) -> None:
     '''配置日志：一次调用，配出两套不同用途的输出。
 
     ═══════════════════════════════════════════════════════════════
@@ -140,6 +144,9 @@ def configure_logging(verbose: bool = False, console_stream=None) -> None:
     这样一来，代码里只要写 log.debug(...) 写技术细节，它自然只进文件；
     写 log.info(...) 写用户关心的状态，两处都能看到。
     不需要维护两套日志调用。
+
+    detailed_console=True 时控制台改用与文件相同的详细格式（开发模式用），
+    这样父进程 tail 出来的子进程日志与父进程自己的输出风格一致。
 
     ═══════════════════════════════════════════════════════════════
     【为什么这个函数可以被重复调用？】
@@ -169,9 +176,21 @@ def configure_logging(verbose: bool = False, console_stream=None) -> None:
     # ③ 控制台 handler（用户视角）
     if console_stream is not None:
         ch = logging.StreamHandler(console_stream)
-        ch.setFormatter(logging.Formatter('%(asctime)s  %(message)s', datefmt='%H:%M:%S'))
-        # 默认只到 INFO；加 -v 才降到 DEBUG 显示技术细节
-        ch.setLevel(logging.DEBUG if verbose else logging.INFO)
+        if detailed_console:
+            # 开发模式：控制台也用文件那套详细格式。
+            # 因为此时父进程还在 tail 子进程的日志文件，tail 出来的是详细格式，
+            # 如果父进程自己的输出是简短格式，同一屏里就两种风格，很割裂。
+            ch.setFormatter(
+                logging.Formatter(
+                    '%(asctime)s.%(msecs)03d %(levelname)-7s [%(name)s:%(lineno)d] (%(threadName)s) %(message)s',
+                    datefmt='%Y-%m-%d %H:%M:%S',
+                )
+            )
+            ch.setLevel(logging.DEBUG)
+        else:
+            ch.setFormatter(logging.Formatter('%(asctime)s  %(message)s', datefmt='%H:%M:%S'))
+            # 默认只到 INFO；加 -v 才降到 DEBUG 显示技术细节
+            ch.setLevel(logging.DEBUG if verbose else logging.INFO)
         root.addHandler(ch)
 
     # ④ 文件 handler（排错视角）

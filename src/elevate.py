@@ -39,17 +39,38 @@ def _entry_script() -> Path:
     return here / 'main.py'
 
 
+def _windowless_python() -> str:
+    '''源码运行时优先用 pythonw.exe（无控制台版本）。
+
+    ★ 为什么必须这样做：
+      python.exe 是**控制台程序**。用 ShellExecuteW('runas') 拉起它时，
+      Windows 会给这个提权后的新进程**新分配一个控制台窗口**。
+      那个窗口跟我们自己的 AllocConsole() 完全无关，--quiet 也关不掉它——
+      结果就是「在 VS Code 里跑一下，却莫名弹出一个黑窗口」。
+
+    pythonw.exe 是同一套解释器的无控制台版本，用它可以彻底避免这个现象。
+    找不到时（罕见）退回 python.exe，至少程序还能跑。
+    '''
+    p = Path(sys.executable)
+    if p.name.lower() == 'python.exe':
+        pw = p.with_name('pythonw.exe')
+        if pw.exists():
+            return str(pw)
+    return sys.executable
+
+
 def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
     '''以管理员身份重启自身。成功发起返回 True（调用方应立刻退出）。
 
-    打包后 sys.executable 就是 exe 本身；源码运行时是 python.exe，
-    需要把 main.py 路径放在参数最前面。
+    打包后 sys.executable 就是 exe 本身（本来就是 GUI 子系统，不会多开窗口）；
+    源码运行时是 python.exe，要换成 pythonw.exe，否则提权后 Windows
+    会给它单开一个控制台（详见 _windowless_python）。
     '''
     if getattr(sys, 'frozen', False):
         exe = sys.executable
         params: list[str] = []
     else:
-        exe = sys.executable
+        exe = _windowless_python()
         params = [str(_entry_script())]
     params.extend(extra_args or [])
     arg_line = ' '.join(_quote(p) for p in params)
