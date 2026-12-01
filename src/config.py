@@ -277,7 +277,11 @@ class Config:
 
     # ── 要接管哪些域名 ──────────────────────────────────────────
     # 本工具只处理这些站点，其余流量完全不碰。
-    # 用“后缀匹配”：填 linux.do 也能覆盖 www.linux.do 这类子域。
+    #
+    # ★ hosts 是**精确匹配**，不支持通配符。matches() 虽然是后缀匹配，
+    #   但 hosts 里只写这里列出的域名本身——子域（www.linux.do、
+    #   avatars.githubusercontent.com …）不会被指向本地代理，
+    #   需要单独列出来才会生效。
     #
     # 【三种加速原理共存】
     # ① linux.do / idcflare.com：在 Cloudflare 上，有 ECH
@@ -287,11 +291,24 @@ class Config:
     # ③ raw.githubusercontent.com：既无 ECH、SNI 又被封，直连必失败，
     #    所以在转发前把 URL 重写到 jsDelivr 镜像（见 proxy._rewrite_mirror）。
     #
-    # 域名用后缀匹配，所以 githubusercontent.com 一条就覆盖了
-    # avatars / objects / user-images / camo 等所有子域。
+    # 注意：下面 githubusercontent.com / githubassets.com 只覆盖父域，
+    # 它们常见的子域（avatars / objects / camo 等）如需走代理要单独加。
     proxy_domains: list[str] = field(
         default_factory=lambda: [
             'linux.do',
+            # linux.do 的常用子域（hosts 不会自动覆盖子域，必须单列）
+            'connect.linux.do',
+            'go.linux.do',
+            'lottery.linux.do',
+            'webmail.linux.do',
+            'nav.linux.do',
+            'wiki.linux.do',
+            'cdk.linux.do',
+            'rate.linux.do',
+            'check.linux.do',
+            'hub.linux.do',
+            '2048.linux.do',
+            'status.linux.do',
             'idcflare.com',
             # GitHub 静态资源（linux.do 页面里大量引用）
             'github.com',

@@ -88,6 +88,17 @@ log = logging.getLogger(__name__)
 _ip_cache: dict[str, tuple[float, list[str]]] = {}
 _IP_CACHE_TTL = 600  # 10 分钟
 
+# 每个域名一把锁：同域名的 DoH 查询只跑一次，后到的等前一个结果。
+# 场景：预热线程和用户的首个请求几乎同时到达，不加锁会各查一次 DoH
+# （实测重复一次 ~750ms）。
+_ip_locks: dict[str, threading.Lock] = {}
+_ip_locks_guard = threading.Lock()
+
+
+def _ip_lock(host: str) -> threading.Lock:
+    with _ip_locks_guard:
+        return _ip_locks.setdefault(host, threading.Lock())
+
 # 单个响应体的上限。上游已被证书校验，这里防的是异常/恶意的超大响应
 # 把进程内存吃光（响应体是完整读进内存后再转发的）。
 MAX_RESPONSE_BODY = 64 * 1024 * 1024
@@ -183,6 +194,18 @@ def resolve_ips(host: str, cfg: Config, known: list[str] | None = None) -> list[
         if cached and now - cached[0] < _IP_CACHE_TTL:
             log.debug('IP 缓存命中 %s -> %s', host, cached[1])
             return cached[1]
+        # 单飞：同域名同时只让一个线程查 DoH，其余等它的结果
+        with _ip_lock(host):
+            # 双检：等锁期间可能已经有线程把缓存写好了
+            now = time.time()
+            cached = _ip_cache.get(host)
+            if cached and now - cached[0] < _IP_CACHE_TTL:
+                log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+                return cached[1]
+            ips = _resolve_ips_fresh(host, cfg)
+            if ips:
+                _ip_cache[host] = (time.time(), ips)
+            return ips
     ips = _resolve_ips_fresh(host, cfg, known)
     if ips:
         _ip_cache[host] = (time.time(), ips)
@@ -201,11 +224,15 @@ def _resolve_ips_fresh(
     多撒几个候选，让 open_tls 逐个尝试，命中可用 IP 的概率高得多。
     '''
     ips: list[str] = []
+    # 本机监听地址不能当上游候选：hosts 生效后系统 DNS 会返回
+    # 127.211.73.84（就是本代理自己），连过去会变成自我连接。
+    local_ips = {cfg.listen_host, cfg.hosts_target}
 
     def _add(items) -> None:
         for ip in items:
-            if ip not in ips:
-                ips.append(ip)
+            if ip in local_ips or ip in ips:
+                continue
+            ips.append(ip)
 
     t_a = time.time()
     # ① DoH A 记录（最可靠，不受污染）；known 由预热传入时跳过重复查询
@@ -596,7 +623,9 @@ def _build_h2_headers(
         fp_headers = {}
     skip = ('host', 'content-length', 'connection', 'accept-encoding', 'transfer-encoding')
     hdrs = {k.lower(): v for k, v in fp_headers.items() if k.lower() not in skip}
-    hdrs['accept-encoding'] = 'identity'  # 要明文，避免 br/gzip 解码失败
+    # 让上游压缩：带宽是瓶颈（实测 ~90KB/s），压缩后传输量能降到 1/3。
+    # 压缩字节直接流式透传，浏览器自己解压，代理不做解码。
+    hdrs['accept-encoding'] = 'gzip, deflate'
     if headers:
         for k, v in headers.items():
             kl = k.lower()
@@ -999,24 +1028,23 @@ class _H2Session:
                 raise pending.error
             if not pending.status:
                 raise ConnectionError('HTTP/2 未收到响应')
-            # ★ 有 content-encoding 时不流式：逐块解压需要额外的流式解压器。
-            #   正常请求带了 accept-encoding: identity，上游不会压缩，
-            #   所以这里几乎不会走到；一旦走到就回退到下面的非流式逻辑。
-            if _header_val(pending.headers, 'content-encoding') is None:
-                self.last_used = time.time()
-                t_now = time.time()
-                log.debug(
-                    '[perf] h2 %s %s ttfb=%.0fms stream=1',
-                    url_host,
-                    path,
-                    ((pending.headers_at or t_now) - t_send) * 1000,
-                )
-                return UpstreamResponse(
-                    status=pending.status,
-                    reason=http.client.responses.get(pending.status, ''),
-                    headers=pending.headers,
-                    body_iter=self._iter_body(pending, sid),
-                )
+            # ★ 压缩字节直接流式透传：浏览器自己解压。
+            #   gzip 是流式友好的，代理不解压反而更快、更省 CPU；
+            #   proxy._forward 会把 content-encoding 原样转给浏览器。
+            self.last_used = time.time()
+            t_now = time.time()
+            log.debug(
+                '[perf] h2 %s %s ttfb=%.0fms stream=1',
+                url_host,
+                path,
+                ((pending.headers_at or t_now) - t_send) * 1000,
+            )
+            return UpstreamResponse(
+                status=pending.status,
+                reason=http.client.responses.get(pending.status, ''),
+                headers=pending.headers,
+                body_iter=self._iter_body(pending, sid),
+            )
 
         # wait() 返回 False 表示超时
         if not pending.done.wait(timeout):
@@ -1036,10 +1064,9 @@ class _H2Session:
             raise ConnectionError('HTTP/2 未收到响应')
 
         # 把分片拼起来，再按需解压。
-        # ★ 流式请求（p.stream=True）的数据在 queue 里而不是 body_parts：
-        #   能走到这里说明上游带了 content-encoding，流式分支回退成了非流式。
-        #   如果这里仍读 body_parts，会拿到空 body（解压失败 → 502，
-        #   或空响应 → 白屏）。
+        # ★ 防御：流式请求的数据在 queue 里而不是 body_parts。当前流式分支
+        #   总是直接返回迭代器，不会走到这里；保留这个收集逻辑是为了将来
+        #   新增的回退路径不会拿到空 body（解压失败 → 502 或白屏）。
         if pending.stream:
             parts: list[bytes] = []
             while True:
@@ -1300,9 +1327,13 @@ def request(
             )
             return resp, sess.ip, sess.ech_ok
         except TimeoutError as e:
-            # ★ 超时不重试。Discourse 的长轮询就是故意挂着不返回，
-            #   重试 3 次会把 60s 的等待放大成 180s，页面看起来完全卡死。
-            #   会话本身没坏，只是这条流回得晚，不必 discard。
+            # ★ 超时不重试：Discourse 的长轮询就是故意挂着不返回，
+            #   重试 3 次会把 60s 的等待放大成 180s。
+            #   但必须丢掉会话：60 秒等不到响应说明这条连接已经不可靠，
+            #   留着它会让后续请求继续复用、各耗 60 秒
+            #   （实测 github.com 就是这样连着超时一串）。
+            if sess is not None:
+                pool.discard(sess)
             raise RuntimeError(f'{url_host} 请求超时: {e}') from e
         except (OSError, ssl.SSLError, h2.exceptions.H2Error) as e:
             # 会话可能已坏，丢掉它，下一轮换一条
