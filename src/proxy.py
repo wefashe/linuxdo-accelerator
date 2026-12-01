@@ -346,6 +346,7 @@ def _fetch_upstream(
     method: str,
     headers: dict[str, str] | None,
     body: bytes | None,
+    stream: bool = False,
 ) -> tuple[transport.UpstreamResponse, str, bool]:
     '''把请求转发到上游，返回 (响应, IP, ECH 是否生效)。
 
@@ -377,6 +378,7 @@ def _fetch_upstream(
                 method=method,
                 headers=headers,
                 body=body,
+                stream=stream,
             )
         except (RuntimeError, OSError, ssl.SSLError) as e:
             last_err = e
@@ -442,18 +444,36 @@ class _DaemonPool:
 
     def __init__(self, workers: int, name: str = 'h2fwd') -> None:
         self._queue: queue.Queue = queue.Queue()
+        self._active = 0
+        self._active_lock = threading.Lock()
         for i in range(workers):
             threading.Thread(target=self._run, name=f'{name}-{i}', daemon=True).start()
 
     def _run(self) -> None:
         while True:
             fn, args = self._queue.get()
+            with self._active_lock:
+                self._active += 1
+            t0 = time.time()
             try:
                 fn(*args)
             except Exception as e:  # noqa: BLE001
                 log.debug('线程池任务异常: %s', e)
+            finally:
+                dt = time.time() - t0
+                with self._active_lock:
+                    self._active -= 1
+                    active = self._active
+                # [perf] 单个任务超过 5 秒 = 可能在占住 worker（长轮询就是典型）。
+                # 配合 submit 里的排队深度，能判断池子是不是被饿死了。
+                if dt >= 5:
+                    log.debug('[perf] 线程池长任务 %.1fs（active=%d）', dt, active)
 
     def submit(self, fn, *args) -> None:
+        depth = self._queue.qsize()
+        if depth > 0:
+            # [perf] 队列非空说明所有 worker 都在忙——这就是“越用越卡”的信号
+            log.debug('[perf] 线程池排队 depth=%d', depth)
         self._queue.put((fn, args))
 
 
@@ -615,6 +635,57 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 return
             window_event.wait(timeout=30)
 
+    def _send_stream(stream_id: int, chunks) -> None:
+        '''把响应体逐块发出去（流式）。
+
+        与 _send_body 的区别：数据不是一次性到齐的，而是边收边发。
+        窗口不足时同样释放锁等 WINDOW_UPDATE；正常结束补一个空
+        DATA + END_STREAM，异常结束则重置流（不能只发 END，否则
+        浏览器会把截断的内容当完整响应）。
+        '''
+        ok = False
+        deadline = time.time() + 300  # 单个响应体的发送总时限
+        try:
+            for chunk in chunks:
+                pos = 0
+                while pos < len(chunk):
+                    with state_lock:
+                        if closing.is_set():
+                            return
+                        try:
+                            window = conn.local_flow_control_window(stream_id)
+                        except h2.exceptions.H2Error:
+                            return
+                        if window > 0:
+                            piece = chunk[
+                                pos : pos + min(window, conn.max_outbound_frame_size)
+                            ]
+                            try:
+                                conn.send_data(stream_id, piece, end_stream=False)
+                            except h2.exceptions.H2Error:
+                                return
+                            pos += len(piece)
+                            _queue_locked()
+                            continue
+                        window_event.clear()
+                    if time.time() > deadline:
+                        log.debug('流式发送超时 stream=%s', stream_id)
+                        return
+                    window_event.wait(timeout=30)
+            ok = True
+        finally:
+            # ★ 不能在 finally 里 return：那会吞掉 chunks 迭代抛出的异常
+            with state_lock:
+                if not closing.is_set():
+                    try:
+                        if ok:
+                            conn.send_data(stream_id, b'', end_stream=True)
+                        else:
+                            conn.reset_stream(stream_id)
+                        _queue_locked()
+                    except h2.exceptions.H2Error:
+                        pass
+
     def _forward(
         stream_id: int,
         method: str,
@@ -632,37 +703,61 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             # 转发（含：镜像重写、ECH 获取、多镜像回退）
             t0 = time.time()
             resp, ip, acc = _fetch_upstream(
-                host, path, cfg, provider, method, headers, body or None
+                host, path, cfg, provider, method, headers, body or None, stream=True
             )
+            streaming = resp.body_iter is not None
             elapsed = time.time() - t0
             log.log(
                 logging.WARNING if resp.status >= 500 else logging.INFO,
                 '[%d] %-4s %-30s %7.2fs %10s',
-                resp.status, method, _short(path), elapsed, _human_size(len(resp.body)),
+                resp.status,
+                method,
+                _short(path),
+                elapsed,
+                _human_size(len(resp.body)) if not streaming else 'stream',
             )
             log.debug(
-                '    ↑ IP=%s ECH=%s 原始字节=%d Host=%s',
-                ip, '是' if acc else '否', len(resp.body), host,
+                '    ↑ IP=%s ECH=%s 原始字节=%s Host=%s',
+                ip,
+                '是' if acc else '否',
+                len(resp.body) if not streaming else '流式',
+                host,
             )
 
             out_headers = [(':status', str(resp.status))]
             for k, v in resp.headers:
                 kl = k.lower()
-                if kl in HOP_BY_HOP or kl in ('content-length', 'transfer-encoding', 'connection'):
+                if kl in HOP_BY_HOP or kl in ('transfer-encoding', 'connection'):
+                    continue
+                if kl == 'content-length':
                     continue
                 out_headers.append((kl, v))
-            out_headers.append(('content-length', str(len(resp.body))))
+            if streaming:
+                # 流式：透传上游的长度（若有），浏览器才好显示进度
+                upstream_cl = next(
+                    (v for k, v in resp.headers if k.lower() == 'content-length'), None
+                )
+                if upstream_cl:
+                    out_headers.append(('content-length', upstream_cl))
+            else:
+                out_headers.append(('content-length', str(len(resp.body))))
 
             with state_lock:
                 if closing.is_set():
                     return
                 try:
-                    conn.send_headers(stream_id, out_headers, end_stream=not resp.body)
+                    conn.send_headers(
+                        stream_id,
+                        out_headers,
+                        end_stream=(not streaming and not resp.body),
+                    )
                 except h2.exceptions.H2Error as e:
                     log.debug('发送响应头失败 stream=%s: %s', stream_id, e)
                     return
                 _queue_locked()
-            if resp.body:
+            if streaming:
+                _send_stream(stream_id, resp.body_iter)
+            elif resp.body:
                 _send_body(stream_id, resp.body)
 
         except (RuntimeError, OSError, ssl.SSLError) as e:

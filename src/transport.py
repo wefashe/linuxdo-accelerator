@@ -62,11 +62,13 @@ from __future__ import annotations
 import gzip
 import http.client
 import logging
+import queue
 import socket
 import ssl
 import threading
 import time
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import h2.config
@@ -103,6 +105,9 @@ class UpstreamResponse:
     reason: str
     headers: list[tuple[str, str]] = field(default_factory=list)
     body: bytes = b''
+    # 流式响应：非 None 时 body 为空，调用方应逐块消费这个迭代器。
+    # 非流式时保持 None，行为与以前完全一致。
+    body_iter: Iterator[bytes] | None = None
 
     def header(self, name: str) -> str | None:
         '''按名字取某个响应头（不区分大小写，HTTP 头名本来就不区分）。'''
@@ -195,20 +200,19 @@ def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
             if ip not in ips:
                 ips.append(ip)
 
+    t_a = time.time()
     # ① DoH A 记录（最可靠，不受污染）
     try:
         _add(doh.addresses(host, cfg.doh_endpoints))
     except (RuntimeError, OSError, ValueError) as e:
         log.debug('DoH A 记录解析 %s 失败: %s', host, e)
 
-    # ② HTTPS RR 里的 ipv4hint（服务器主动提示的 IP，有时比 A 记录更全）
-    try:
-        rec = doh.https_record(host, cfg.doh_endpoints)
-        if rec and rec.ipv4hint:
-            _add(rec.ipv4hint)
-    except (RuntimeError, OSError, ValueError) as e:
-        log.debug('HTTPS RR 提示解析 %s 失败: %s', host, e)
-
+    # ② 不再单独查 HTTPS RR 的 ipv4hint。
+    #    EchProvider 为了拿 ECH 配置已经查过同一条 RR（结果缓存 1 小时），
+    #    这里再查一次是纯重复：实测 linux.do 一次 RR 约 615ms，
+    #    和 A 记录（约 684ms）串起来占掉冷启动的近一半。
+    #    A 记录通常给 2 个候选，不够时下面用系统 DNS 兜底。
+    t_sys = time.time()
     # ③ 候选不够时用系统 DNS 补（可能被污染，但只是额外候选，通不了会被跳过）
     if len(ips) < 2:
         try:
@@ -217,7 +221,16 @@ def _resolve_ips_fresh(host: str, cfg: Config) -> list[str]:
         except OSError as e:
             log.debug('系统 DNS 解析 %s 失败: %s', host, e)
 
-    log.debug('解析 %s -> %s', host, ips)
+    t_end = time.time()
+    # [perf] 各阶段耗时：定位冷启动到底慢在哪一段
+    log.debug(
+        '[perf] 解析 %s A=%.0fms sys=%.0fms total=%.0fms -> %s',
+        host,
+        (t_sys - t_a) * 1000,
+        (t_end - t_sys) * 1000,
+        (t_end - t_a) * 1000,
+        ips,
+    )
     return ips
 
 
@@ -253,20 +266,25 @@ def open_tls(
     # 第一轮用缓存的 IP，全部失败后清缓存重新解析再试一次：
     # CF 边缘会轮换，缓存 10 分钟的旧 IP 若已下线，不清缓存会连续失败。
     for attempt in range(2):
+        t_resolve = time.time()
         ips = resolve_ips(host, cfg)
+        t_resolved = time.time()
         if not ips:
             raise RuntimeError(f'无法解析 {host} 的地址')
         for ip in ips:
             raw: socket.socket | None = None
             try:
                 # 第 1 步：TCP 三次握手（connect_timeout 是建连超时）
+                t_tcp = time.time()
                 raw = socket.create_connection((ip, port), cfg.connect_timeout)
+                t_connected = time.time()
                 raw.settimeout(cfg.connect_timeout)
 
                 # 第 2 步：TLS 握手。server_hostname 就是内层真实域名，
                 # 由于带了 ECH，它会被加密后放进 ClientHello，
                 # 外层只暴露 public_name（cloudflare-ech.com）。
                 tls = ctx.wrap_socket(raw, server_hostname=host)
+                t_handshaked = time.time()
 
                 # 第 3 步：握手完成后把超时改宽。
                 # 因为后面读响应可能遇到长轮询（服务器故意挂几十秒不回），
@@ -275,6 +293,15 @@ def open_tls(
                 log.debug(
                     '握手成功 %s:%d 外层SNI=%s ALPN=%s',
                     ip, port, host, tls.selected_alpn_protocol(),
+                )
+                # [perf] 建成一条新连接的三段耗时（解析命中缓存时会很小）
+                log.debug(
+                    '[perf] 握手 %s ip=%s 解析=%.0fms tcp=%.0fms tls=%.0fms',
+                    host,
+                    ip,
+                    (t_resolved - t_resolve) * 1000,
+                    (t_connected - t_tcp) * 1000,
+                    (t_handshaked - t_connected) * 1000,
                 )
                 return tls, ip, ctx
             except (ssl.SSLError, OSError) as e:
@@ -418,9 +445,11 @@ def _request_h1(
     if body is not None:
         hdrs['content-length'] = str(len(body))
     raw = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in hdrs.items()) + '\r\n'
+    t0 = time.time()
     tls.sendall(raw.encode('latin-1') + (body or b''))
 
     head, rest = _read_until(tls, b'\r\n\r\n')
+    t_head = time.time()
     lines = head.decode('latin-1').split('\r\n')
     if not lines or len(lines[0].split(' ', 2)) < 2:
         raise RuntimeError(f'非法响应行: {lines[:1]}')
@@ -495,20 +524,50 @@ def _request_h1(
     resp.body = decoded
     if decoded is not raw_body:
         resp.headers = [(k, v) for k, v in resp.headers if k.lower() != 'content-encoding']
+    # [perf] 首字节（响应头读完）与整条响应的耗时
+    log.debug(
+        '[perf] h1 %s %s ttfb=%.0fms total=%.0fms bytes=%d',
+        url_host,
+        path,
+        (t_head - t0) * 1000,
+        (time.time() - t0) * 1000,
+        len(decoded),
+    )
     return resp
 
 
 class _Pending:
     '''一个进行中的 h2 请求（对应一条 stream）。'''
 
-    __slots__ = ('done', 'status', 'headers', 'body_parts', 'size', 'error')
+    __slots__ = (
+        'done',
+        'status',
+        'headers',
+        'body_parts',
+        'size',
+        'headers_at',
+        'headers_ready',
+        'queue',
+        'ended',
+        'stream',
+        'error',
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, stream: bool = False) -> None:
         self.done = threading.Event()
         self.status = 0
         self.headers: list[tuple[str, str]] = []
         self.body_parts: list[bytes] = []
         self.size = 0  # 已收到的字节数，用于卡住异常巨大的响应
+        self.headers_at = 0.0  # 收到响应头的时刻（算 TTFB 用）
+        # 流式专用：响应头一到就 set，让 request 立刻返回迭代器，
+        # 而不是等到整个 body 收完（那等于没做流式）。
+        self.headers_ready = threading.Event()
+        # 流式：读线程每收到一块就 put，消费者逐块 get。
+        # 无界队列 + 立即 ack —— 这一轮先换 TTFB，内存峰值不变。
+        self.queue: queue.Queue = queue.Queue()
+        self.ended = False
+        self.stream = stream
         self.error: Exception | None = None
 
 
@@ -673,6 +732,11 @@ class _H2Session:
             pending = self._shutdown_locked()
         for p in pending:
             p.error = ConnectionError(f'上游连接已断开: {reason}')
+            p.headers_ready.set()
+            if p.stream:
+                p.ended = True
+                p.queue.put(p.error)
+                p.queue.put(None)
             p.done.set()
         try:
             self.tls.close()
@@ -693,6 +757,8 @@ class _H2Session:
         p = self._pending.get(getattr(ev, 'stream_id', -1))
         if isinstance(ev, h2.events.ResponseReceived):
             if p is not None:
+                if not p.headers_at:
+                    p.headers_at = time.time()
                 for name, value in ev.headers:
                     nm = name.decode('latin-1') if isinstance(name, bytes) else str(name)
                     val = value.decode('latin-1') if isinstance(value, bytes) else str(value)
@@ -704,9 +770,12 @@ class _H2Session:
                             # 不能让它把读线程弄崩，只把这个请求判为失败。
                             self._pending.pop(ev.stream_id, None)
                             p.error = ConnectionError(f'非法的 HTTP 状态码: {val!r}')
+                            p.headers_ready.set()
                             p.done.set()
                     else:
                         p.headers.append((nm, val))
+                if p.status:
+                    p.headers_ready.set()
         elif isinstance(ev, h2.events.DataReceived):
             if p is not None:
                 p.size += len(ev.data)
@@ -717,13 +786,20 @@ class _H2Session:
                     p.error = ConnectionError(
                         f'响应体超过上限 {MAX_RESPONSE_BODY} 字节'
                     )
+                    if p.stream:
+                        p.ended = True
+                        p.queue.put(p.error)
+                        p.queue.put(None)
                     p.done.set()
                     try:
                         self.conn.reset_stream(ev.stream_id)
                     except h2.exceptions.H2Error:
                         pass
                 else:
-                    p.body_parts.append(ev.data)
+                    if p.stream:
+                        p.queue.put(ev.data)
+                    else:
+                        p.body_parts.append(ev.data)
             try:
                 self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
             except h2.exceptions.H2Error:
@@ -731,11 +807,19 @@ class _H2Session:
         elif isinstance(ev, h2.events.StreamEnded):
             if p is not None:
                 self._pending.pop(ev.stream_id, None)
+                p.ended = True
+                if p.stream:
+                    p.queue.put(None)
                 p.done.set()
         elif isinstance(ev, h2.events.StreamReset):
             if p is not None:
                 self._pending.pop(ev.stream_id, None)
                 p.error = ConnectionError(f'流被重置: {ev.error_code}')
+                p.headers_ready.set()
+                if p.stream:
+                    p.ended = True
+                    p.queue.put(p.error)
+                    p.queue.put(None)
                 p.done.set()
         elif isinstance(ev, h2.events.WindowUpdated):
             # 发送窗口变大：唤醒可能在等窗口的 _send_body
@@ -774,7 +858,18 @@ class _H2Session:
             reason = f'读写失败 {type(e).__name__}: {e}'
         except h2.exceptions.H2Error as e:
             reason = f'协议错误: {e}'
-        self._shutdown(reason)
+        except Exception as e:  # noqa: BLE001
+            # 兵底：后台线程的未捕获异常会被 threading.excepthook 打到
+            # 用户控制台，而这里已经没法把连接恢复。记下来后照常关闭。
+            reason = f'未预期错误: {type(e).__name__}: {e}'
+            log.error('h2 读线程异常：%s', e)
+            log.debug('h2 读线程异常详情', exc_info=True)
+        finally:
+            # ★ 必须放在 finally：如果 _dispatch 抛了上面两个 except 之外的
+            #   异常，这里不执行的话读线程会直接死，而流式消费者的
+            #   queue.get() 没有超时，会永久卡住（worker 泄漏）。
+            #   _shutdown 自身对 _closed 幂等，重复调用安全。
+            self._shutdown(reason)
 
     def _send_body(self, sid: int, body: bytes, timeout: float) -> None:
         '''把请求体按发送窗口切帧发出去（调用前请求头已发出）。
@@ -825,6 +920,7 @@ class _H2Session:
         headers: dict[str, str] | None,
         body: bytes | None,
         timeout: float,
+        stream: bool = False,
     ) -> UpstreamResponse:
         '''在这条连接上发一个请求，并等它完成。
 
@@ -836,7 +932,8 @@ class _H2Session:
           持锁等会把其它想发请求的线程全部堵死（多路复用就白做了）。
         '''
         all_headers = _build_h2_headers(self.ctx, url_host, path, method, headers, body)
-        pending = _Pending()
+        t_send = time.time()
+        pending = _Pending(stream=stream)
 
         # ── 阶段一：下发请求 ────────────────────────────────────
         with self._state_lock:
@@ -876,6 +973,41 @@ class _H2Session:
                 raise
 
         # ── 阶段二：等读线程把结果送回来 ────────────────────────
+        if stream:
+            # ★ 流式只等「响应头」，不等整个 body。
+            #   如果这里仍等 done（流结束），stream 就退化成非流式了
+            #   —— 实测会白等到整个 500KB 下载完才返回。
+            if not pending.headers_ready.wait(timeout):
+                with self._state_lock:
+                    self._pending.pop(sid, None)
+                    try:
+                        self.conn.reset_stream(sid)
+                    except h2.exceptions.H2Error:
+                        pass
+                raise TimeoutError(f'上游响应超时（{timeout}s）')
+            if pending.error is not None:
+                raise pending.error
+            if not pending.status:
+                raise ConnectionError('HTTP/2 未收到响应')
+            # ★ 有 content-encoding 时不流式：逐块解压需要额外的流式解压器。
+            #   正常请求带了 accept-encoding: identity，上游不会压缩，
+            #   所以这里几乎不会走到；一旦走到就回退到下面的非流式逻辑。
+            if _header_val(pending.headers, 'content-encoding') is None:
+                self.last_used = time.time()
+                t_now = time.time()
+                log.debug(
+                    '[perf] h2 %s %s ttfb=%.0fms stream=1',
+                    url_host,
+                    path,
+                    ((pending.headers_at or t_now) - t_send) * 1000,
+                )
+                return UpstreamResponse(
+                    status=pending.status,
+                    reason=http.client.responses.get(pending.status, ''),
+                    headers=pending.headers,
+                    body_iter=self._iter_body(pending, sid),
+                )
+
         # wait() 返回 False 表示超时
         if not pending.done.wait(timeout):
             # 超时后要把登记撤掉，否则读线程以后收到这条流的数据会找不到主
@@ -896,6 +1028,17 @@ class _H2Session:
         # 把分片拼起来，再按需解压
         resp_body = b''.join(pending.body_parts)
         resp_headers = pending.headers
+        # [perf] TTFB 看「等上游开始回」的时间，total 看整条响应的下载时间。
+        # 两者差距大说明瓶颈在传输量，差距小说明在 RTT。
+        t_end = time.time()
+        log.debug(
+            '[perf] h2 %s %s ttfb=%.0fms total=%.0fms bytes=%d',
+            url_host,
+            path,
+            ((pending.headers_at or t_end) - t_send) * 1000,
+            (t_end - t_send) * 1000,
+            len(resp_body),
+        )
         decoded = _decode_body(resp_body, _header_val(resp_headers, 'content-encoding'))
         if decoded is None:
             raise RuntimeError(
@@ -914,6 +1057,26 @@ class _H2Session:
             headers=resp_headers,
             body=decoded,
         )
+
+    def _iter_body(self, pending: _Pending, sid: int) -> Iterator[bytes]:
+        '''流式读取响应体：读线程每收到一块就放进 queue，这里逐块 yield。'''
+        try:
+            while True:
+                item = pending.queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            if not pending.ended:
+                # 消费者提前退出（浏览器关页/断开）：重置上游流，
+                # 否则服务端会继续把整个响应推过来
+                with self._state_lock:
+                    try:
+                        self.conn.reset_stream(sid)
+                    except h2.exceptions.H2Error:
+                        pass
 
 
 class _H2Pool:
@@ -1052,6 +1215,7 @@ def _request_oneshot(
     headers: dict[str, str] | None,
     body: bytes | None,
     port: int,
+    stream: bool = False,
 ) -> tuple[UpstreamResponse, str, bool]:
     '''一次性连接（非默认端口时用；不进池）。'''
     tls, ip, ctx = open_tls(url_host, cfg, ech_bytes, port)
@@ -1061,10 +1225,11 @@ def _request_oneshot(
             sess = _H2Session(url_host, tls, ip, ctx, accepted)
             try:
                 return sess.request(
-                    url_host, path, method, headers, body, cfg.read_timeout
+                    url_host, path, method, headers, body, cfg.read_timeout, stream=stream
                 ), ip, accepted
             finally:
                 sess.close()
+        # h1 路径不支持流式：返回完整 body，调用方会自然回退
         return _request_h1(tls, ctx, url_host, path, method, headers, body), ip, accepted
     finally:
         try:
@@ -1082,10 +1247,17 @@ def request(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     port: int = 443,
+    stream: bool = False,
 ) -> tuple[UpstreamResponse, str, bool]:
-    '''发请求：走 h2 会话池（多路复用 + 复用握手）。返回 (响应, IP, ECH 是否生效)。'''
+    '''发请求：走 h2 会话池（多路复用 + 复用握手）。返回 (响应, IP, ECH 是否生效)。
+
+    stream=True 时，h2 路径返回带 body_iter 的响应（边收边给），
+    调用方需要逐块消费；h1 路径与非流式回退时 body_iter 为 None。
+    '''
     if port != 443:
-        return _request_oneshot(url_host, path, cfg, ech_bytes, method, headers, body, port)
+        return _request_oneshot(
+            url_host, path, cfg, ech_bytes, method, headers, body, port, stream=stream
+        )
 
     pool = _get_pool(cfg)
 
@@ -1094,7 +1266,9 @@ def request(
         sess: _H2Session | None = None
         try:
             sess = pool.get(url_host, ech_bytes)
-            resp = sess.request(url_host, path, method, headers, body, cfg.read_timeout)
+            resp = sess.request(
+                url_host, path, method, headers, body, cfg.read_timeout, stream=stream
+            )
             return resp, sess.ip, sess.ech_ok
         except TimeoutError as e:
             # ★ 超时不重试。Discourse 的长轮询就是故意挂着不返回，
