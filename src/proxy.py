@@ -977,14 +977,16 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 _respond(tls, resp.status, resp.reason, resp.headers, resp.body)
                 elapsed = time.time() - t0
                 # 控制台一行说完；IP/ECH 这类细节只进文件
+                # 与 h2 路径保持同一种格式：有确切大小时才追加列
+                size_col = f'  {_human_size(len(resp.body)):>10}'
                 log.log(
                     logging.WARNING if resp.status >= 500 else logging.INFO,
-                    '[%d] %-4s %-30s %7.2fs %10s',
+                    '[%d] %-4s %-30s %7.2fs%s',
                     resp.status,
                     req.method,
                     _short(req.target),
                     elapsed,
-                    _human_size(len(resp.body)),
+                    size_col,
                 )
                 log.debug('    ↑ IP=%s ECH=%s 原始字节=%d Host=%s', ip, '是' if acc else '否', len(resp.body), host)
             except (RuntimeError, OSError, ssl.SSLError) as e:

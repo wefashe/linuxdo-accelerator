@@ -64,6 +64,8 @@ SERVER_KEY = 'linuxdo-accelerator-server.key'
 CA_COMMON_NAME = 'LinuxDo Accelerator Local CA'
 CA_ORG = 'LinuxDo Accelerator'
 VALID_DAYS = 3650
+# 服务器证书的域名指纹文件（内容不变就复用，变了才重签）
+SERVER_STAMP = '.server-domains'
 
 
 def _now() -> dt.datetime:
@@ -85,7 +87,21 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert_path, key_path = cert_dir / CA_CERT, cert_dir / CA_KEY
     if cert_path.exists() and key_path.exists():
-        return cert_path, key_path
+        try:
+            x509.load_pem_x509_certificate(cert_path.read_bytes())
+            serialization.load_pem_private_key(
+                key_path.read_bytes(), password=None
+            )
+            return cert_path, key_path
+        except (OSError, ValueError, TypeError) as e:
+            # 文件在但内容坏了：继续用会让后续签名和系统信任库对不上，
+            # 只能重新生成一套（用户需要重新安装 CA）。
+            log.warning('原有根证书不可用（%s），将重新生成一套', e)
+            # 旧 CA 换了之后，它签发的服务器证书也失效，删掉域名指纹强制重签
+            try:
+                (cert_dir / SERVER_STAMP).unlink()
+            except OSError:
+                pass
 
     # 首次运行（或文件被删）才会走到这里，值得提示一句：
     # 新生成了 CA，意味着要重新往系统信任库装一次。
@@ -133,7 +149,7 @@ def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None
     '''按域名集合签发叶子证书（缺省不为每个请求单独签，域名变了才重签）。'''
     ca_cert_path, ca_key_path = ensure_ca(cert_dir)
     cert_path, key_path = cert_dir / SERVER_CERT, cert_dir / SERVER_KEY
-    stamp = cert_dir / '.server-domains'
+    stamp = cert_dir / SERVER_STAMP
     wanted = sorted({d.lower() for d in domains})
     # CN 用配置里的第一个域名（主域名），而不是排序后的结果，
     # 否则用户看证书会看到 idcflare.com 而困惑
