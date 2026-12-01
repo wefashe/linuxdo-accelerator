@@ -1186,7 +1186,9 @@ class _H2Pool:
 
     def _new(self, host: str, ech_bytes: bytes | None) -> _H2Session:
         tls, ip, ctx = open_tls(host, self.cfg, ech_bytes)
-        ech_ok = ech_effective(tls, host)
+        # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
+        # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
+        ech_ok = ech_effective(tls, host) if ech_bytes else False
         log.debug('新建 h2 会话 %s (%s)', host, ip)
         return _H2Session(host, tls, ip, ctx, ech_ok)
 
@@ -1275,7 +1277,7 @@ def _request_oneshot(
       会立即失效。非标端口只用于诊断，调用方不要传 stream。
     '''
     tls, ip, ctx = open_tls(url_host, cfg, ech_bytes, port)
-    accepted = ech_effective(tls, url_host)
+    accepted = ech_effective(tls, url_host) if ech_bytes else False
     try:
         if tls.selected_alpn_protocol() == 'h2':
             sess = _H2Session(url_host, tls, ip, ctx, accepted)
