@@ -1025,8 +1025,23 @@ class _H2Session:
         if not pending.status:
             raise ConnectionError('HTTP/2 未收到响应')
 
-        # 把分片拼起来，再按需解压
-        resp_body = b''.join(pending.body_parts)
+        # 把分片拼起来，再按需解压。
+        # ★ 流式请求（p.stream=True）的数据在 queue 里而不是 body_parts：
+        #   能走到这里说明上游带了 content-encoding，流式分支回退成了非流式。
+        #   如果这里仍读 body_parts，会拿到空 body（解压失败 → 502，
+        #   或空响应 → 白屏）。
+        if pending.stream:
+            parts: list[bytes] = []
+            while True:
+                item = pending.queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                parts.append(item)
+            resp_body = b''.join(parts)
+        else:
+            resp_body = b''.join(pending.body_parts)
         resp_headers = pending.headers
         # [perf] TTFB 看「等上游开始回」的时间，total 看整条响应的下载时间。
         # 两者差距大说明瓶颈在传输量，差距小说明在 RTT。
@@ -1217,7 +1232,11 @@ def _request_oneshot(
     port: int,
     stream: bool = False,
 ) -> tuple[UpstreamResponse, str, bool]:
-    '''一次性连接（非默认端口时用；不进池）。'''
+    '''一次性连接（非默认端口时用；不进池）。
+
+    ★ 不支持流式：本函数返回前会关闭连接，stream=True 拿到的 body_iter
+      会立即失效。非标端口只用于诊断，调用方不要传 stream。
+    '''
     tls, ip, ctx = open_tls(url_host, cfg, ech_bytes, port)
     accepted = ech_effective(tls, url_host)
     try:
