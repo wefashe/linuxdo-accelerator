@@ -303,6 +303,30 @@ def _human_size(n: int) -> str:
     return f'{n / (1024 * 1024):.1f} MB'
 
 
+def _short_error(e: Exception) -> str:
+    '''把异常压缩成用户能看懂的一句话；完整原因仍在 DEBUG 日志里。
+
+    异常链经常是「RuntimeError → ConnectionError → ConnectionResetError →
+    WinError」，全打出来就是三行堵墙。控制台只需要“哪个环节坏了”。
+    '''
+    msg = str(e)
+    if '无法解析' in msg:
+        return '上游域名解析失败'
+    if isinstance(e, TimeoutError) or '超时' in msg:
+        return '上游超时'
+    if (
+        isinstance(e, ConnectionError)
+        or 'ConnectionReset' in msg
+        or '上游连接已断开' in msg
+    ):
+        return '上游连接被重置'
+    if '握手失败' in msg:
+        return '上游握手失败'
+    if isinstance(e, OSError):
+        return f'网络错误（{type(e).__name__}）'
+    return f'{type(e).__name__}: {msg[:60]}'
+
+
 def _rewrite_mirror(
     host: str, path: str, cfg: config.Config, index: int = 0
 ) -> tuple[str, str]:
@@ -817,7 +841,11 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 _send_body(stream_id, resp.body)
 
         except (RuntimeError, OSError, ssl.SSLError) as e:
-            log.error('[ERR] %-4s %-30s %s: %s', method, _short(path), type(e).__name__, e)
+            log.error(
+                '[ERR] %-4s %-30s %s（%s）',
+                method, _short(path), _short_error(e), host,
+            )
+            log.debug('错误详情：%s: %s', type(e).__name__, e)
             _send_simple(stream_id, 502, f'{type(e).__name__}: {e}')
         except Exception as e:  # noqa: BLE001
             log.error('处理请求时出现意外错误：%s', e)
@@ -990,7 +1018,11 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 )
                 log.debug('    ↑ IP=%s ECH=%s 原始字节=%d Host=%s', ip, '是' if acc else '否', len(resp.body), host)
             except (RuntimeError, OSError, ssl.SSLError) as e:
-                log.error('[ERR] %-4s %-30s %s: %s', req.method, _short(req.target), type(e).__name__, e)
+                log.error(
+                    '[ERR] %-4s %-30s %s（%s）',
+                    req.method, _short(req.target), _short_error(e), host,
+                )
+                log.debug('错误详情：%s: %s', type(e).__name__, e)
                 _error(tls, 502, 'Bad Gateway', f'{type(e).__name__}: {e}')
                 break
             if not req.keep_alive:
