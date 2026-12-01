@@ -107,8 +107,13 @@ uv add --dev pyinstaller
 14:23:08  已就绪，现在可以访问 https://linux.do
 14:23:11  [200] GET  /                        0.43s   503.0 KB
 14:23:12  [404] GET  /favicon.ico             0.21s     1.2 KB
+14:23:13  [200] GET  /user_avatar/...          0.72s
 14:23:15  [ERR] GET  /api/foo                 RuntimeError: 上游超时
 ```
+
+行末的 `503.0 KB` 是这条响应的总大小（从上游的 `content-length` 取）；
+上游没给长度（chunked 传输，如长轮询）时先显示 `0 B`，传输结束后再补一行
+`↳ 实际传输 …` 给出真实字节数。
 
 **文件**（排错用）—— 毫秒时间 + 模块:行号 + 线程名，含 DEBUG 细节：
 

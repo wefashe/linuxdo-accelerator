@@ -248,8 +248,8 @@ def start(cfg: config.Config) -> int:
         log.error('接管域名失败：%s', msg)
         notice.error('无法完成设置，请以管理员身份运行后重试。')
         return 1
-    # msg 里带内网 IP（如 127.211.73.84），对用户没意义，只说接了几个站
-    log.info('已接管 %d 个网站', len(cfg.proxy_domains))
+    # msg 里带内网 IP（如 127.211.73.84），对用户没意义，只说接了多少域名
+    log.info('已接管 %d 个域名', len(cfg.proxy_domains))
 
     provider = config.EchProvider(cfg)
 

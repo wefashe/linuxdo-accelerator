@@ -380,6 +380,23 @@ class Config:
         )
 
 
+def domain_groups(domains: list[str]) -> list[tuple[str, list[str]]]:
+    '''按「最短父域名」把域名分组，只用于日志展示。
+
+    linux.do 的所有子域归到 linux.do，idcflare.com 的子域归到 idcflare.com，
+    github 系三个域名互为独立（没有共同父域名），各成一组。
+    '''
+    if not domains:
+        return []
+    groups: dict[str, list[str]] = {}
+    for d in domains:
+        parent = min(
+            (p for p in domains if d == p or d.endswith('.' + p)), key=len
+        )
+        groups.setdefault(parent, []).append(d)
+    return list(groups.items())
+
+
 def load_config(path: Path | None = None) -> Config:
     '''读取配置文件；文件不存在或损坏时用默认值并重写一份。
 

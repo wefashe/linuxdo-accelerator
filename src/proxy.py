@@ -674,14 +674,15 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 return
             window_event.wait(timeout=30)
 
-    def _send_stream(stream_id: int, chunks) -> None:
-        '''把响应体逐块发出去（流式）。
+    def _send_stream(stream_id: int, chunks) -> int:
+        '''把响应体逐块发出去（流式），返回实际发出的字节数。
 
         与 _send_body 的区别：数据不是一次性到齐的，而是边收边发。
         窗口不足时同样释放锁等 WINDOW_UPDATE；正常结束补一个空
         DATA + END_STREAM，异常结束则重置流（不能只发 END，否则
         浏览器会把截断的内容当完整响应）。
         '''
+        sent = 0
         ok = False
         deadline = time.time() + 300  # 单个响应体的发送总时限
         try:
@@ -690,11 +691,11 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 while pos < len(chunk):
                     with state_lock:
                         if closing.is_set():
-                            return
+                            return sent
                         try:
                             window = conn.local_flow_control_window(stream_id)
                         except h2.exceptions.H2Error:
-                            return
+                            return sent
                         if window > 0:
                             piece = chunk[
                                 pos : pos + min(window, conn.max_outbound_frame_size)
@@ -702,14 +703,15 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                             try:
                                 conn.send_data(stream_id, piece, end_stream=False)
                             except h2.exceptions.H2Error:
-                                return
+                                return sent
                             pos += len(piece)
+                            sent += len(piece)
                             _queue_locked()
                             continue
                         window_event.clear()
                     if time.time() > deadline:
                         log.debug('流式发送超时 stream=%s', stream_id)
-                        return
+                        return sent
                     window_event.wait(timeout=30)
             ok = True
         finally:
@@ -724,6 +726,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         _queue_locked()
                     except h2.exceptions.H2Error:
                         pass
+        return sent
 
     def _forward(
         stream_id: int,
@@ -746,14 +749,28 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             )
             streaming = resp.body_iter is not None
             elapsed = time.time() - t0
+            # 流式时 resp.body 是空的，大小只能从上游的 content-length 拿；
+            # 没有（chunked）才留空。普通用户看到的就是真实总大小。
+            cl = ''
+            if streaming:
+                cl = next(
+                    (v for k, v in resp.headers if k.lower() == 'content-length'), ''
+                )
+            if cl.isdigit():
+                size_col = f'  {_human_size(int(cl)):>10}'
+            elif not streaming:
+                size_col = f'  {_human_size(len(resp.body)):>10}'
+            else:
+                # chunked 没有长度信息，显示 0 B 占位，让大小列始终对齐
+                size_col = f'  {_human_size(0):>10}'
             log.log(
                 logging.WARNING if resp.status >= 500 else logging.INFO,
-                '[%d] %-4s %-30s %7.2fs %10s',
+                '[%d] %-4s %-30s %7.2fs%s',
                 resp.status,
                 method,
                 _short(path),
                 elapsed,
-                _human_size(len(resp.body)) if not streaming else 'stream',
+                size_col,
             )
             log.debug(
                 '    ↑ IP=%s ECH=%s 原始字节=%s Host=%s',
@@ -773,11 +790,8 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 out_headers.append((kl, v))
             if streaming:
                 # 流式：透传上游的长度（若有），浏览器才好显示进度
-                upstream_cl = next(
-                    (v for k, v in resp.headers if k.lower() == 'content-length'), None
-                )
-                if upstream_cl:
-                    out_headers.append(('content-length', upstream_cl))
+                if cl:
+                    out_headers.append(('content-length', cl))
             else:
                 out_headers.append(('content-length', str(len(resp.body))))
 
@@ -795,7 +809,10 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     return
                 _queue_locked()
             if streaming:
-                _send_stream(stream_id, resp.body_iter)
+                sent = _send_stream(stream_id, resp.body_iter)
+                if not cl.isdigit() and sent:
+                    # chunked / 畸形 content-length：等 body 发完才知道真实大小，补一行
+                    log.info('    ↳ 实际传输 %s', _human_size(sent))
             elif resp.body:
                 _send_body(stream_id, resp.body)
 
@@ -1093,7 +1110,13 @@ def serve(
     # 控制台只说用户能理解的：接了哪些站点、已就绪。
     # 证书文件名、监听地址这类参数只进文件日志。
     log.debug('服务器证书：%s', chain_path)
-    log.info('接管域名：%s', ', '.join(cfg.proxy_domains))
+    groups = config.domain_groups(cfg.proxy_domains)
+    log.info('接管域名（%d 个域名族）：', len(groups))
+    for parent, members in groups:
+        if len(members) > 1:
+            log.info('  %s 及 %d 个子域', parent, len(members) - 1)
+        else:
+            log.info('  %s', parent)
     log.debug('正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
     if on_ready:
         on_ready(f'{cfg.listen_host}:{cfg.listen_port}')
