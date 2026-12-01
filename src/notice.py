@@ -17,6 +17,46 @@ import sys
 log = logging.getLogger(__name__)
 
 _console_stream = None
+_popups_enabled = True
+_quiet = False
+
+
+def has_output() -> bool:
+    '''当前进程有没有可用的 stdout（终端 / IDE / 重定向文件）。
+
+    这是「开发场景」vs「双击场景」的分水岭：
+      - 有 stdout → 日志能回到用户眼前（VS Code 终端、命令行），无需弹窗/开窗
+      - 无 stdout → --windowed 打包或双击启动，只能靠弹窗和控制台窗口
+    '''
+    out = sys.stdout
+    if out is None:
+        return False
+    try:
+        out.write('')
+        out.flush()
+        return True
+    except (ValueError, OSError, AttributeError):
+        return False
+
+
+def set_quiet() -> None:
+    '''切换到「静默子进程」模式：不开控制台、不弹窗，日志只写文件。
+
+    用途：开发场景提权时，子进程的 stdout 回不到父进程的终端，
+    与其 AllocConsole 开一个黑窗，不如安静地写文件，由父进程 tail 展示。
+    '''
+    global _quiet, _popups_enabled
+    _quiet = True
+    _popups_enabled = False
+
+
+def disable_popups() -> None:
+    '''切换到「前台开发模式」：只写日志，不再弹系统对话框。
+
+    终端/IDE 里日志直接可见，再弹窗就是双重打扰（还抢焦点）。
+    '''
+    global _popups_enabled
+    _popups_enabled = False
 
 
 def set_console_title(title: str) -> None:
@@ -43,9 +83,20 @@ def ensure_console():
     if os.name != 'nt':
         return None
 
-    # 已经有真实控制台（--console 打包，或从终端启动）就直接用
-    name = getattr(sys.stdout, 'name', '') or ''
-    if name and name != 'nul':
+    # 静默模式：提权子进程不开控制台（日志写文件，由父进程 tail 展示）
+    if _quiet:
+        return None
+
+    # 已经有能用的输出流就直接用：终端、VS Code 调试控制台、重定向到文件都算。
+    #
+    # ★ 不要按 sys.stdout.name 判断：VS Code 的 Python 调试器（debugpy）
+    # 会把 sys.stdout 换成自己的 OutputEvent 对象，它没有 name 属性，
+    # getattr 拿到 ''，于是被误判成「没有控制台」—— 本来调试控制台好好的，
+    # 却在旁边又 AllocConsole 了一个黑窗口。
+    # 改用「能不能写」判断：能写就说明有人接，无需新建。
+    if has_output():
+        # 终端/IDE 里日志本来就看得见，关掉弹窗，避免双重打扰
+        disable_popups()
         return sys.stdout
 
     try:
@@ -94,15 +145,18 @@ def _one_line(text: str) -> str:
 def info(text: str, title: str = 'linux.do 加速器') -> None:
     '''成功提示，3 秒后自动关闭。'''
     log.info('%s', _one_line(text))
-    _message_box(text, title, MB_ICONINFORMATION, timeout_ms=3000)
+    if _popups_enabled:
+        _message_box(text, title, MB_ICONINFORMATION, timeout_ms=3000)
 
 
 def error(text: str, title: str = 'linux.do 加速器') -> None:
     '''错误提示，需用户确认。'''
     log.error('%s', _one_line(text))
-    _message_box(text, title, MB_ICONERROR)
+    if _popups_enabled:
+        _message_box(text, title, MB_ICONERROR)
 
 
 def warn(text: str, title: str = 'linux.do 加速器') -> None:
     log.warning('%s', _one_line(text))
-    _message_box(text, title, MB_ICONWARNING)
+    if _popups_enabled:
+        _message_box(text, title, MB_ICONWARNING)

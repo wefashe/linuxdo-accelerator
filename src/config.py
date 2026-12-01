@@ -308,8 +308,17 @@ class Config:
 
     @property
     def hosts_target(self) -> str:
-        '''hosts 里该写哪个 IP：优先 hosts_ip，没配就用监听地址。'''
-        return self.hosts_ip or self.listen_host
+        '''hosts 里该写哪个 IP：优先 hosts_ip，没配就用监听地址。
+
+        ★ 0.0.0.0 / :: 是「监听所有接口」的意思，不能当 hosts 的目标地址用。
+        真写进 hosts 的话浏览器连不上（Windows 不接受 0.0.0.0 作为目的地址），
+        表现为「开了加速但所有站点打不开」。
+        监听 0.0.0.0 时浏览器走 127.0.0.1 依然能连上（本地接口也在监听范围内）。
+        '''
+        ip = self.hosts_ip or self.listen_host
+        if ip in ('0.0.0.0', '::', ''):
+            return '127.0.0.1'
+        return ip
 
     def matches(self, host: str) -> bool:
         '''判断某个域名是否归本工具管。

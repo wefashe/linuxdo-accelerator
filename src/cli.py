@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import ca, config, doh, ech, hosts, transport
+import ca, config, doh, ech, hosts, notice, transport
 
 log = logging.getLogger(__name__)
 
@@ -206,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
         description='LinuxDo 本地加速器（DoH 取 ECH + 本地终结代理）。不带参数运行即开启/关闭。',
     )
     ap.add_argument('-v', '--verbose', action='store_true', help='输出 DEBUG 级日志')
+    ap.add_argument('--quiet', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--stop', action='store_true', help='停止加速（等同于再次双击）')
     ap.add_argument('--status', action='store_true', help='用弹窗显示当前状态')
     ap.add_argument('--uninstall', action='store_true', help='一键还原：停代理、撤 hosts、卸载根证书')
@@ -263,6 +264,10 @@ def _run() -> int:
     ap = build_parser()
     a = ap.parse_args()
     setup_logging(a.verbose)
+
+    # 静默子进程：由提权父进程拉起，日志只写文件，父进程负责 tail 展示。
+    if a.quiet:
+        notice.set_quiet()
 
     if a.cmd:
         return int(a.func(a))

@@ -251,6 +251,15 @@ def takeover(cfg: config.Config) -> bool:
         return True
 
     log.info('检测到已有实例在运行，正在停止它…')
+
+    # ★ 旧实例可能还在启动中（互斥体已占但 control.port 还没写）。
+    # 这时 is_running() 是 False，直接跳过停止会误判成「无法让它退出」。
+    # 给它几秒时间把控制通道就绪，或者自己退出。
+    for _ in range(10):
+        if is_running(cfg):
+            break
+        time.sleep(0.2)
+
     if is_running(cfg):
         if not send_stop(cfg):
             log.warning('停止指令未得到回应，仍在等待旧实例退出…')

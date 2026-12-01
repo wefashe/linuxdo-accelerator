@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
+import threading
 import time
 
 import ca
@@ -36,6 +38,116 @@ def _cleanup() -> None:
         # 失败时不能也打“已还原”——那种日志会把排错带入坑里
         log.error('恢复网络设置失败：%s', msg)
     instance.cleanup_files()
+
+
+def _open_browser(url: str) -> None:
+    '''用**系统默认浏览器**打开页面。
+
+    为什么用 os.startfile 而不是指定 chrome.exe / msedge.exe：
+    用户装了什么浏览器、把哪个设成了默认，就应该用哪个。
+    硬编码任何一个都会把不用它的用户当成空气。
+
+    Windows 上 os.startfile 走 ShellExecute，跟双击一个 .url 文件等价，
+    会交给默认浏览器处理。它不存在于非 Windows 平台，所以有降级路径。
+    '''
+    try:
+        os.startfile(url)  # type: ignore[attr-defined]  # 仅 Windows 有
+        log.info('已用默认浏览器打开 %s', url)
+        return
+    except (OSError, AttributeError) as e:
+        log.debug('os.startfile 不可用（%s），改用 webbrowser 模块', e)
+
+    # 降级：webbrowser 在 Windows 上也会调 ShellExecute
+    try:
+        import webbrowser
+
+        if webbrowser.open(url):
+            log.info('已用默认浏览器打开 %s', url)
+            return
+    except Exception as e:  # noqa: BLE001  # 打开浏览器失败不该影响代理运行
+        log.debug('webbrowser 打开失败: %s', e)
+
+    log.warning('无法自动打开浏览器，请手动访问 %s', url)
+
+
+def _tail_and_wait(cfg: config.Config) -> int:
+    '''开发场景提权后：父进程实时把子进程日志显示到当前终端。
+
+    背景：提权必须用 ShellExecuteW(runas) 拉起**新进程**，新进程的
+    stdout 回不到当前终端（进程隔离），它只能把日志写文件。
+    父进程在这里盯日志文件，把新增内容打印出来，模拟“前台运行”。
+
+    Ctrl+C 时通知子进程停止（走控制端口），父进程自己退出。
+    '''
+    log_path = config.log_dir() / 'accelerator.log'
+    log.info('已提权启动，正在显示后台日志（按 Ctrl+C 停止）…')
+
+    f = None
+    started_at = time.time()
+    ever_alive = False
+    last_alive = time.time()
+    try:
+        while True:
+            # 子进程退出判定，分两种情况：
+            #   ① 曾经就绪过 → 之后控制端口连续不可达 2 秒就算退出。
+            #      控制端口是本地回环连接，没有网络抖动，连不上基本就是
+            #      进程已退出（或正在退出），给 2 秒绰绰有余。
+            #      刚启动那几秒控制端口还没就绪，不能误判。
+            #   ② 从未就绪 → 启动失败（如端口被占），30 秒后放弃等待。
+            #
+            # ★ 这段必须放在循环最前，不能只在 readline 分支里：
+            #   否则日志文件一直打不开时，open 失败的 continue 会跳过这里，
+            #   父进程就永远退不出去。
+            if instance.is_running(cfg):
+                ever_alive = True
+                last_alive = time.time()
+            elif ever_alive and time.time() - last_alive > 2:
+                break
+            elif not ever_alive and time.time() - started_at > 30:
+                break
+
+            # 日志文件可能还没出现（子进程刚启动），等它被创建
+            if f is None:
+                try:
+                    f = open(log_path, encoding='utf-8', errors='replace')
+                    f.seek(0, 2)  # 只读新内容，旧日志不重复回放
+                except OSError:
+                    f = None
+                    time.sleep(0.2)
+                    continue
+
+            line = f.readline()
+            if line:
+                # 直接写 stdout，不走 logging：否则又会写回日志文件形成循环
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            else:
+                # 处理 RotatingFileHandler 的轮转：文件被改名后，旧句柄
+                # 指向已归档文件，读不到新内容，需要重新打开。
+                try:
+                    if f.tell() > os.path.getsize(log_path):
+                        f.close()
+                        f = None
+                        continue
+                except OSError:
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
+                    f = None
+                    continue
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        log.info('正在停止后台加速…')
+        instance.send_stop(cfg)
+        return 130
+    finally:
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+    return 0
 
 
 def start(cfg: config.Config) -> int:
@@ -95,6 +207,16 @@ def start(cfg: config.Config) -> int:
     def _ready(addr: str) -> None:
         log.info('已就绪，现在可以访问 https://linux.do')
         log.info('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
+        # ★ 放后台线程：on_ready 是主线程在 accept 循环之前调的，
+        # os.startfile 偶尔会被安全软件 hook 扫描、或首次打开 https 时
+        # 弹「选择应用」对话框，一阻塞就把 accept 拖住了。
+        # 浏览器晚开一两秒无所谓，但代理不能因此不接新连接。
+        threading.Thread(
+            target=_open_browser,
+            args=('https://linux.do',),
+            name='open-browser',
+            daemon=True,
+        ).start()
 
     try:
         # ★ on_close=_cleanup：必须传。
@@ -208,6 +330,16 @@ def toggle(cfg: config.Config) -> int:
         return stop(cfg, need_admin=True)
 
     if not elevate.is_admin():
+        if notice.has_output():
+            # ★ 开发场景（终端 / VS Code / IDE）：提权，但不让子进程开黑窗。
+            # 提权用 ShellExecuteW(runas) 拉起新进程，新进程 stdout 不连当前
+            # 终端，若让它 AllocConsole 就会弹一个黑窗（用户抱怨过的现象）。
+            # 所以给子进程传 --quiet：它只写日志文件、不开窗，父进程在这里
+            # tail 日志文件把内容显示到当前终端，体验上等价于“前台运行”。
+            if not elevate.relaunch_as_admin(['--quiet']):
+                notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
+                return 1
+            return _tail_and_wait(cfg)
         if not elevate.relaunch_as_admin([]):
             notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
             return 1
