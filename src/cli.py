@@ -294,6 +294,10 @@ def main() -> int:
         # 异步 KeyboardInterrupt 会绕过内层 except——绝不能让它变成 traceback
         logging.getLogger('cli').info('收到 Ctrl+C，已退出')
         return 130
+    finally:
+        # 退出前把积压的控制台日志写完：写线程是 daemon 的，
+        # 不 drain 的话最后几行（“正在停止…”）会在解释器退出时被丢掉。
+        config.drain_console()
 
 
 if __name__ == '__main__':

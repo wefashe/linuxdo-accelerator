@@ -1043,7 +1043,7 @@ class _H2Session:
                 status=pending.status,
                 reason=http.client.responses.get(pending.status, ''),
                 headers=pending.headers,
-                body_iter=self._iter_body(pending, sid),
+                body_iter=self._iter_body(pending, sid, timeout),
             )
 
         # wait() 返回 False 表示超时
@@ -1110,11 +1110,24 @@ class _H2Session:
             body=decoded,
         )
 
-    def _iter_body(self, pending: _Pending, sid: int) -> Iterator[bytes]:
-        '''流式读取响应体：读线程每收到一块就放进 queue，这里逐块 yield。'''
+    def _iter_body(
+        self, pending: _Pending, sid: int, idle_timeout: float
+    ) -> Iterator[bytes]:
+        '''流式读取响应体：读线程每收到一块就放进 queue，这里逐块 yield。
+
+        idle_timeout 是「两块数据之间最多等多久」的兵底。上游有时既不
+        发数据也不关连接（半死状态），没有这个上限时消费方会永久阻塞在
+        queue.get() 上——worker 就漏掉了（实测漏过一个 52 分钟的任务，
+        期间同域名的其它请求一直在排队）。
+        '''
         try:
             while True:
-                item = pending.queue.get()
+                try:
+                    item = pending.queue.get(timeout=idle_timeout)
+                except queue.Empty:
+                    raise TimeoutError(
+                        f'{self.host} 响应体空闲超时（{idle_timeout:g}s 无数据）'
+                    ) from None
                 if item is None:
                     break
                 if isinstance(item, Exception):
@@ -1122,9 +1135,12 @@ class _H2Session:
                 yield item
         finally:
             if not pending.ended:
-                # 消费者提前退出（浏览器关页/断开）：重置上游流，
-                # 否则服务端会继续把整个响应推过来
+                # 消费者提前退出（浏览器关页/断开）或空闲超时：
+                # ① 必须从 _pending 里摘掉：否则 inflight 永远 >0，
+                #    这条会话既不会因空闲被回收，也会白占流额度；
+                # ② 重置上游流，否则服务端会继续把整个响应推过来。
                 with self._state_lock:
+                    self._pending.pop(sid, None)
                     try:
                         self.conn.reset_stream(sid)
                     except h2.exceptions.H2Error:

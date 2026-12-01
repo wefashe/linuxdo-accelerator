@@ -36,8 +36,10 @@ import base64
 import json
 import logging
 import os
+import queue
 import re
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -125,6 +127,127 @@ def is_verbose() -> bool:
     return _verbose
 
 
+class _AsyncConsoleStream:
+    '''把控制台写入丢给后台线程，写阻塞不再传染给调用方。
+
+    【为什么必须有这一层】
+    Windows 控制台有个经典行为：只要用户在窗口里拖选文字（复制日志），
+    所有往控制台的写入都会阻塞，直到取消选择。而 logging 的 handler
+    带锁，第一个线程卡在 WriteConsole 上，后面所有写日志的线程就在
+    这把锁上排队——转发的 worker 全部僵死，页面跟着卡住。
+    实测过一次卡 52 分钟：13 个 worker 在同一毫秒才被放出来。
+
+    这层只保证「日志不会卡住业务线程」：入队是非阻塞的，队列满了就
+    丢日志（丢日志远好过卡死页面）。
+    '''
+
+    def __init__(self, target, maxsize: int = 8192) -> None:
+        self._target = target
+        self._queue: queue.Queue = queue.Queue(maxsize)
+        self._closed = False
+        # 已入队但还没写完的条数。退出前靠它判断“积压写完了没”，
+        # 比 queue.empty() 可靠（empty() 的文档明确说仅供调试参考）。
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._thread = threading.Thread(
+            target=self._run, name='console-writer', daemon=True
+        )
+        self._thread.start()
+
+    def write(self, text: str) -> int:
+        if self._closed:
+            return 0
+        # 入队和计数必须在同一临界区：否则写线程可能就在“入队成功”和
+        # “计数 +1”之间把这行写完并减到 0，紧接着的 +1 会让 drain()
+        # 白等到超时（日志早已写完，却还是多等一秒）。
+        with self._inflight_lock:
+            try:
+                self._queue.put_nowait(text)
+            except queue.Full:
+                # 控制台卡太久导致积压：宁可丢，也不能阻塞业务线程
+                return len(text)
+            self._inflight += 1
+            self._idle.clear()
+        return len(text)
+
+    def flush(self) -> None:
+        # 真正的 flush 在写线程里做。这里必须保持非阻塞：
+        # StreamHandler 每写一行都会调一次 flush。
+        return None
+
+    def drain(self, timeout: float = 1.0) -> None:
+        '''尽力把已入队的日志写完，最多等 timeout 秒。
+
+        写线程是 daemon 的：解释器退出时会直接杀掉它，不 drain 的话
+        最后几行（比如“正在停止…”）就丢了。控制台若正卡在选中状态，
+        这里等到 timeout 就放弃——慢一点退出总比退不掉好。
+        '''
+        self._idle.wait(timeout)
+
+    def close(self) -> None:
+        '''停止写线程。短暂等积压写完，避免重配日志时丢内容。'''
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass  # 队满时哨兵进不去，写线程还有 _closed 兜底
+        # 只等一小会儿：目标流若正被控制台选中卡住，绝不能拖住调用方
+        self._thread.join(timeout=0.3)
+
+    def _run(self) -> None:
+        while True:
+            try:
+                text = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                # 哨兵可能因队满没插进去，靠这个分支退出
+                if self._closed:
+                    return
+                continue
+            if text is None:
+                return
+            try:
+                try:
+                    self._target.write(text)
+                    self._target.flush()
+                except UnicodeEncodeError:
+                    # 某行含目标流编不了的字符（io 文档：文本流写入可能抛
+                    # UnicodeEncodeError；sys.stdout 的 errors 默认是 strict）。
+                    # 只丢这一行，不能因为一行就把整个控制台日志永久关掉。
+                    continue
+                except Exception:  # noqa: BLE001
+                    # 目标流不可用（控制台被关）：标记关闭并退出，
+                    # 让后续日志直接丢弃，而不是无限积压。
+                    self._closed = True
+                    return
+            finally:
+                # 无论成功、丢弃还是关闭，都要把这条从计数里消掉，
+                # 否则 drain() 会一直等到超时。
+                self._done()
+
+    def _done(self) -> None:
+        with self._inflight_lock:
+            self._inflight -= 1
+            if self._inflight <= 0:
+                self._inflight = 0
+                self._idle.set()
+
+
+def drain_console(timeout: float = 1.0) -> None:
+    '''把积压的控制台日志写完（退出前调一次）。
+
+    只处理控制台那一路：文件 handler 是同步写的，进程退出时
+    logging.shutdown() 自己会 flush。
+    '''
+    for handler in list(logging.getLogger().handlers):
+        stream = getattr(handler, 'stream', None)
+        if isinstance(stream, _AsyncConsoleStream):
+            stream.drain(timeout)
+
+
 def configure_logging(
     verbose: bool = False,
     console_stream=None,
@@ -171,6 +294,10 @@ def configure_logging(
     # ① 先拆掉所有旧 handler（重复调用时不拆会重复输出）
     for h in list(root.handlers):
         root.removeHandler(h)
+        # 旧的控制台异步流要一起收掉，否则重新配置日志会漏一个写线程
+        stream = getattr(h, 'stream', None)
+        if isinstance(stream, _AsyncConsoleStream):
+            stream.close()
         try:
             h.close()
         except Exception:  # 旧 handler 关不掉也不影响新配置，忽略
@@ -183,6 +310,10 @@ def configure_logging(
 
     # ③ 控制台 handler（用户视角）
     if console_stream is not None:
+        # ★ 必须包成异步的：控制台被选中文字时写入会阻塞，同步写会把
+        #   所有转发 worker 一起拖死（见 _AsyncConsoleStream 的说明）。
+        if not isinstance(console_stream, _AsyncConsoleStream):
+            console_stream = _AsyncConsoleStream(console_stream)
         ch = logging.StreamHandler(console_stream)
         if detailed_console:
             # 开发模式：控制台也用文件那套详细格式。

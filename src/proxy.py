@@ -739,6 +739,16 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     window_event.wait(timeout=30)
             ok = True
         finally:
+            # 显式关闭上游生成器：generator 的 finally 只在 close() 或
+            # 垃圾回收时执行，而回收时机在语言层面不保证（CPython 只是
+            # 碰巧靠引用计数及时）。不关的话，上游那条流可能继续推数据，
+            # 要等下一次 GC 才被重置。
+            close = getattr(chunks, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
             # ★ 不能在 finally 里 return：那会吞掉 chunks 迭代抛出的异常
             with state_lock:
                 if not closing.is_set():
