@@ -310,6 +310,8 @@ class Config:
             '2048.linux.do',
             'status.linux.do',
             'idcflare.com',
+            # idcflare 的常用子域（同样需要单列）
+            'connect.idcflare.com',
             # GitHub 静态资源（linux.do 页面里大量引用）
             'github.com',
             'githubusercontent.com',

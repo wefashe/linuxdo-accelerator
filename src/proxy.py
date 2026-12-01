@@ -447,6 +447,7 @@ class _DaemonPool:
         self._queue: queue.Queue = queue.Queue()
         self._active = 0
         self._active_lock = threading.Lock()
+        self._name = name
         for i in range(workers):
             threading.Thread(target=self._run, name=f'{name}-{i}', daemon=True).start()
 
@@ -468,34 +469,71 @@ class _DaemonPool:
                 # [perf] 单个任务超过 5 秒 = 可能在占住 worker（长轮询就是典型）。
                 # 配合 submit 里的排队深度，能判断池子是不是被饿死了。
                 if dt >= 5:
-                    log.debug('[perf] 线程池长任务 %.1fs（active=%d）', dt, active)
+                    log.debug(
+                        '[perf] %s 长任务 %.1fs（active=%d）', self._name, dt, active
+                    )
 
     def submit(self, fn, *args) -> None:
         depth = self._queue.qsize()
-        if depth > 0:
-            # [perf] 队列非空说明所有 worker 都在忙——这就是“越用越卡”的信号
-            log.debug('[perf] 线程池排队 depth=%d', depth)
+        # [perf] 队列非空说明所有 worker 都在忙——这就是“越用越卡”的信号。
+        # 只在 depth 是 10 的倍数时打：每请求一行会把日志刷满。
+        if depth > 0 and depth % 10 == 0:
+            log.debug('[perf] %s 排队 depth=%d', self._name, depth)
         self._queue.put((fn, args))
 
 
-# 全局转发线程池：所有 h2 连接共用。
+# 转发线程池：按域名族分开，不同站点互不抢 worker。
 #
-# 为什么不能每条连接建一个？
-# 浏览器可能同时开多条 h2 连接（linux.do / GitHub 系多个域名、
-# 多个标签页、甚至同一域名的不同隔离上下文）。如果每条连接 32 个线程，
-# 很容易堆到上百个。用一个共享池就够：32 个 worker 服务所有连接。
-_h2_pool: _DaemonPool | None = None
-_h2_pool_lock = threading.Lock()
+# 之前所有站点共用一个 32 worker 池，github 的慢请求（链路 ~22KB/s）
+# 会把 linux.do / idcflare 也拖慢（实测 depth 涨到 90）。现在每个
+# 域名族一个池：
+#   linux.do（含所有子域）  32 worker
+#   idcflare.com           32 worker
+#   github.com / githubusercontent.com / githubassets.com  8 worker（慢）
+# 池是懒创建的，配置里新增域名族时会自动多一个池。
+_SLOW_POOL_KEYS = ('github.com', 'githubusercontent.com', 'githubassets.com')
+_DEFAULT_POOL_WORKERS = 32
+_SLOW_POOL_WORKERS = 8
+
+_pools: dict[str, _DaemonPool] = {}
+_pools_lock = threading.Lock()
 
 
-def _get_h2_pool() -> _DaemonPool:
-    '''取全局转发线程池（懒加载）。'''
-    global _h2_pool
-    if _h2_pool is None:
-        with _h2_pool_lock:
-            if _h2_pool is None:
-                _h2_pool = _DaemonPool(workers=32, name='h2fwd')
-    return _h2_pool
+def _pool_key(host: str, cfg: config.Config) -> str:
+    '''把 host 归到最顶层（最短）的匹配域名，作为池的 key。
+
+    connect.linux.do / go.linux.do 都归到 linux.do 同一个池；
+    idcflare.com 和 github.com 各自独立。
+    '''
+    matches = [d for d in cfg.proxy_domains if host == d or host.endswith('.' + d)]
+    # 未匹配的 host（扫描器 / 畸形请求）共用一个兜底池，
+    # 否则每个未知 host 都会新建一个 16 worker 的池。
+    return min(matches, key=len) if matches else '(other)'
+
+
+def _get_pool(key: str) -> _DaemonPool:
+    # 快路径：池已存在时无锁返回（高并发提交时避免每次抢锁）
+    pool = _pools.get(key)
+    if pool is not None:
+        return pool
+    with _pools_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            if key == '(other)':
+                # 未知 host 只会得到 421，几个 worker 就够
+                workers = 4
+            elif key in _SLOW_POOL_KEYS:
+                workers = _SLOW_POOL_WORKERS
+            else:
+                workers = _DEFAULT_POOL_WORKERS
+            pool = _DaemonPool(workers=workers, name=f'h2-{key[:16]}')
+            _pools[key] = pool
+        return pool
+
+
+def _pool_for(host: str, cfg: config.Config) -> _DaemonPool:
+    '''按域名族选池：不同站点互不抢 worker。'''
+    return _get_pool(_pool_key(host, cfg))
 
 
 def _parse_h2_request(headers: list[tuple[str, str]]) -> tuple[str, str, str, dict[str, str]]:
@@ -769,10 +807,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             log.debug('意外错误详情', exc_info=True)
             _send_simple(stream_id, 500, '内部错误')
 
-    # ★ 用全局共享池，不是每条连接一个。
-    # 详见 _get_h2_pool 上方的说明。
-    executor = _get_h2_pool()
-
+    # ★ 池不再在这里固定：每个请求按域名选池（见 _pool_for）。
     try:
         while True:
             try:
@@ -783,6 +818,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 continue
             if not data:
                 break
+            to_submit: list[tuple] = []
             with state_lock:
                 events = conn.receive_data(data)
                 for ev in events:
@@ -823,14 +859,23 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         if st is not None:
                             method, path, host, hdrs = _parse_h2_request(st.headers)
                             body = b''.join(st.body_parts)
-                            executor.submit(
-                                _forward, ev.stream_id, method, path, host, hdrs, body
+                            to_submit.append(
+                                (ev.stream_id, method, path, host, hdrs, body)
                             )
                     elif isinstance(ev, h2.events.StreamReset):
                         streams.pop(ev.stream_id, None)
                     elif isinstance(ev, h2.events.WindowUpdated):
                         window_event.set()
                 _queue_locked()
+            # ★ 提交必须在锁外：_pool_for 首次遇到某个域名族时要创建池
+            #   （启动 16 个线程），在 state_lock 里做会卡住读线程。
+            for args in to_submit:
+                _pool_for(args[3], cfg).submit(_forward, *args)
+    except h2.exceptions.H2Error as e:
+        # 浏览器发了畸形帧 / 流状态错乱：记下来并优雅结束，
+        # 不让一个协议错误把整条连接上所有未完成流一起打断
+        # （否则浏览器会报 net::ERR_CONNECTION_CLOSED）。
+        log.debug('h2 协议错误，连接结束: %s', e)
     except (OSError, ssl.SSLError) as e:
         log.debug('h2 连接结束: %s', e)
     finally:
