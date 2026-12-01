@@ -278,17 +278,20 @@ def parse_https(rdata: bytes) -> HttpsRecord:
                 j += 1 + n
 
         elif key == SVC_IPV4HINT:
-            # 值是连续的 4 字节 IPv4 地址，每 4 字节一个
+            # 值是连续的 4 字节 IPv4 地址，每 4 字节一个。
+            # ★ 用 len(val) - 3 作上界：尾部不足 4 字节时直接丢掉，
+            #   否则 IPv4Address(短 bytes) 会抛错，把整条 HTTPS RR 解析弄挂
+            #   （同文件 addresses() 也做了同样的长度过滤）。
             rec.ipv4hint = [
                 str(ipaddress.IPv4Address(val[k : k + 4]))
-                for k in range(0, len(val), 4)
+                for k in range(0, len(val) - 3, 4)
             ]
 
         elif key == SVC_IPV6HINT:
-            # 值是连续的 16 字节 IPv6 地址，每 16 字节一个
+            # 值是连续的 16 字节 IPv6 地址，每 16 字节一个（同上，容错尾部残片）
             rec.ipv6hint = [
                 str(ipaddress.IPv6Address(val[k : k + 16]))
-                for k in range(0, len(val), 16)
+                for k in range(0, len(val) - 15, 16)
             ]
 
         elif key == SVC_ECH:

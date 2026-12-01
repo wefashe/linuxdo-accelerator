@@ -95,6 +95,16 @@ def acquire() -> bool:
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
+        # ★ 必须显式声明签名：HANDLE 在 64 位下是 8 字节指针，
+        #   ctypes 默认按 c_int（4 字节）解释返回值和参数，句柄会被
+        #   截断成错误的值，CloseHandle 也可能关错对象。
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_wchar_p,
+        )
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
         handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         already = kernel32.GetLastError() == _ERROR_ALREADY_EXISTS
 
@@ -103,6 +113,14 @@ def acquire() -> bool:
                 kernel32.CloseHandle(handle)
             log.debug('互斥体已存在，说明已有实例在运行')
             return False
+
+        if not handle:
+            # 创建失败（句柄为 NULL）：放行，但不假装自己拿到了锁
+            log.warning(
+                '创建单实例互斥体失败（GetLastError=%s），本次不做互斥保护',
+                kernel32.GetLastError(),
+            )
+            return True
 
         _handle = handle
         log.debug('已获得单实例互斥体')

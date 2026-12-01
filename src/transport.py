@@ -86,6 +86,10 @@ log = logging.getLogger(__name__)
 _ip_cache: dict[str, tuple[float, list[str]]] = {}
 _IP_CACHE_TTL = 600  # 10 分钟
 
+# 单个响应体的上限。上游已被证书校验，这里防的是异常/恶意的超大响应
+# 把进程内存吃光（响应体是完整读进内存后再转发的）。
+MAX_RESPONSE_BODY = 64 * 1024 * 1024
+
 
 @dataclass
 class UpstreamResponse:
@@ -339,7 +343,14 @@ def _read_exact(sock: ssl.SSLSocket, rest: bytes, n: int) -> bytes:
     return buf[:n]
 
 
-def _decode_body(body: bytes, encoding: str | None) -> bytes:
+def _decode_body(body: bytes, encoding: str | None) -> bytes | None:
+    '''按 Content-Encoding 解压响应体。
+
+    返回 None 表示「头里声明了编码，但数据解不开」——调用方必须把整条
+    响应判为失败（502），而不是把半截压缩数据当成功内容回给浏览器
+    （那会变成 200 + 前端解码错误，日志里什么都看不到）。
+    返回 body 本身表示「没有编码」或「编码不认识/没装库」，原样透传。
+    '''
     if not encoding:
         return body
     enc = encoding.lower()
@@ -347,16 +358,27 @@ def _decode_body(body: bytes, encoding: str | None) -> bytes:
         if enc == 'gzip':
             return gzip.decompress(body)
         if enc == 'deflate':
-            return zlib.decompress(body)
+            try:
+                return zlib.decompress(body)
+            except zlib.error:
+                # ★ 有些服务器发的是 raw deflate（无 zlib 头）。
+                #   HTTP 对 deflate 的定义有歧义，两种都在现实中存在；
+                #   不回退的话这类响应会被判成 502。
+                return zlib.decompress(body, -zlib.MAX_WBITS)
         if enc == 'br':
             try:
                 import brotli  # type: ignore[import-not-found]
-
-                return brotli.decompress(body)
             except ImportError:
+                # 没装 brotli：没有解压能力，原样透传（浏览器自己会解）
                 return body
-    except (OSError, zlib.error):
-        return body
+            try:
+                return brotli.decompress(body)
+            except Exception:  # noqa: BLE001
+                # brotli 的异常类型由扩展模块定义，不保证是 OSError
+                return None
+    except (OSError, zlib.error, EOFError):
+        # EOFError：gzip 数据被截断时抛它而不是 OSError
+        return None
     return body
 
 
@@ -418,7 +440,7 @@ def _request_h1(
 
     te = resp.header('Transfer-Encoding')
     if te and 'chunked' in te.lower():
-        chunks, buf = [], rest
+        chunks, buf, received = [], rest, len(rest)
         while True:
             while b'\r\n' not in buf:
                 more = tls.recv(65536)
@@ -432,14 +454,29 @@ def _request_h1(
                 break
             if size == 0:
                 break
+            received += size
+            if received > MAX_RESPONSE_BODY:
+                raise RuntimeError(f'响应体超过上限 {MAX_RESPONSE_BODY} 字节')
             data = _read_exact(tls, buf, size + 2)
             chunks.append(data[:size])
             buf = data[size + 2 :]
         raw_body = b''.join(chunks)
     else:
         cl = resp.header('Content-Length')
-        if cl and cl.isdigit():
-            raw_body = _read_exact(tls, rest, int(cl))
+        # 不用 isdigit() 判断：'²'.isdigit() 是 True，但 int('²') 会抛。
+        # ★ need 用 -1 表示「没有可用的 Content-Length」：不能用 need > 0
+        #   判断，否则 Content-Length: 0（204/304/HEAD 的常态）会掉进
+        #   「读到连接关闭」分支，白等到 read_timeout 才失败。
+        need = -1
+        if cl:
+            try:
+                need = int(cl)
+            except ValueError:
+                need = -1
+        if need >= 0:
+            if need > MAX_RESPONSE_BODY:
+                raise RuntimeError(f'响应体超过上限 {MAX_RESPONSE_BODY} 字节')
+            raw_body = _read_exact(tls, rest, need)
         else:
             buf = rest
             while True:
@@ -447,8 +484,14 @@ def _request_h1(
                 if not more:
                     break
                 buf += more
+                if len(buf) > MAX_RESPONSE_BODY:
+                    raise RuntimeError(f'响应体超过上限 {MAX_RESPONSE_BODY} 字节')
             raw_body = buf
     decoded = _decode_body(raw_body, resp.header('Content-Encoding'))
+    if decoded is None:
+        raise RuntimeError(
+            '响应体解压失败（Content-Encoding=%s）' % resp.header('Content-Encoding')
+        )
     resp.body = decoded
     if decoded is not raw_body:
         resp.headers = [(k, v) for k, v in resp.headers if k.lower() != 'content-encoding']
@@ -458,13 +501,14 @@ def _request_h1(
 class _Pending:
     '''一个进行中的 h2 请求（对应一条 stream）。'''
 
-    __slots__ = ('done', 'status', 'headers', 'body_parts', 'error')
+    __slots__ = ('done', 'status', 'headers', 'body_parts', 'size', 'error')
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.status = 0
         self.headers: list[tuple[str, str]] = []
         self.body_parts: list[bytes] = []
+        self.size = 0  # 已收到的字节数，用于卡住异常巨大的响应
         self.error: Exception | None = None
 
 
@@ -572,6 +616,9 @@ class _H2Session:
         self._pending: dict[int, _Pending] = {}
         self._closed = False
         self.last_used = time.time()
+        # 对端发来 WINDOW_UPDATE 时由读线程 set，供 _send_body 等窗口用。
+        # 与 _state_lock 配合：clear 和 set 都在锁内，避免漏掉通知。
+        self._window_event = threading.Event()
 
         # 发客户端连接前言（h2 规定第一步要先发一个 SETTINGS 帧）
         self.conn.initiate_connection()
@@ -662,7 +709,21 @@ class _H2Session:
                         p.headers.append((nm, val))
         elif isinstance(ev, h2.events.DataReceived):
             if p is not None:
-                p.body_parts.append(ev.data)
+                p.size += len(ev.data)
+                if p.size > MAX_RESPONSE_BODY:
+                    # 超过上限：放弃这条响应，但必须继续 ack，
+                    # 否则流控窗口不释放，同一连接上后续请求会卡死。
+                    self._pending.pop(ev.stream_id, None)
+                    p.error = ConnectionError(
+                        f'响应体超过上限 {MAX_RESPONSE_BODY} 字节'
+                    )
+                    p.done.set()
+                    try:
+                        self.conn.reset_stream(ev.stream_id)
+                    except h2.exceptions.H2Error:
+                        pass
+                else:
+                    p.body_parts.append(ev.data)
             try:
                 self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
             except h2.exceptions.H2Error:
@@ -676,6 +737,9 @@ class _H2Session:
                 self._pending.pop(ev.stream_id, None)
                 p.error = ConnectionError(f'流被重置: {ev.error_code}')
                 p.done.set()
+        elif isinstance(ev, h2.events.WindowUpdated):
+            # 发送窗口变大：唤醒可能在等窗口的 _send_body
+            self._window_event.set()
 
     def _read_loop(self) -> None:
         reason = '未知原因'
@@ -712,6 +776,47 @@ class _H2Session:
             reason = f'协议错误: {e}'
         self._shutdown(reason)
 
+    def _send_body(self, sid: int, body: bytes, timeout: float) -> None:
+        '''把请求体按发送窗口切帧发出去（调用前请求头已发出）。
+
+        ★ 为什么不能一口气 send_data：
+          h2 的发送窗口初始只有 65535 字节（连接级与流级共享），
+          超出窗口的 send_data 会抛 FlowControlError。对端发来
+          WINDOW_UPDATE 才会变大，所以窗口用尽时必须释放锁去等。
+
+        ★ 为什么 clear() 必须在锁内：
+          读线程的 set() 也在锁内，两者用同一把锁才能保证
+          「清完等待」不会把已经到来的通知漏掉。
+        '''
+        pos = 0
+        total = len(body)
+        deadline = time.time() + timeout
+        while pos < total:
+            with self._state_lock:
+                if self._closed:
+                    raise ConnectionError('连接已关闭')
+                try:
+                    window = self.conn.local_flow_control_window(sid)
+                except h2.exceptions.H2Error as e:
+                    raise ConnectionError(f'取发送窗口失败: {e}') from None
+                if window > 0:
+                    size = min(window, self.conn.max_outbound_frame_size)
+                    chunk = body[pos : pos + size]
+                    self.conn.send_data(
+                        sid, chunk, end_stream=(pos + len(chunk) >= total)
+                    )
+                    pos += len(chunk)
+                    out = self.conn.data_to_send()
+                else:
+                    self._window_event.clear()
+                    out = b''
+            if out:
+                self._send(out)
+                continue
+            if time.time() > deadline:
+                raise TimeoutError(f'发送请求体超时（{timeout}s）')
+            self._window_event.wait(timeout=min(5.0, max(0.1, deadline - time.time())))
+
     def request(
         self,
         url_host: str,
@@ -743,25 +848,32 @@ class _H2Session:
             self._pending[sid] = pending
 
             # 发请求头。没有 body 时直接把流标记为结束（end_stream=True）
-            self.conn.send_headers(sid, all_headers, end_stream=not body)
-
-            if body:
-                # ★ h2 规定单个数据帧最大 16384 字节。
-                # 超了会抛 FrameTooLargeError（本项目就踩过这个坑），
-                # 所以必须自己切片，最后一片才标 end_stream。
-                max_frame = self.conn.max_outbound_frame_size
-                for i in range(0, len(body), max_frame):
-                    self.conn.send_data(
-                        sid,
-                        body[i : i + max_frame],
-                        end_stream=(i + max_frame >= len(body)),
-                    )
+            try:
+                self.conn.send_headers(sid, all_headers, end_stream=not body)
+            except BaseException:
+                self._pending.pop(sid, None)
+                raise
 
             # 把这一轮累积的帧一次性拿出来（在锁内取，保证顺序）
             out = self.conn.data_to_send()
 
         # 在锁外真正写 socket（写操作有自己的 _send_lock）
         self._send(out)
+
+        if body:
+            # ★ 请求体受 h2 发送窗口约束，交给 _send_body 按窗口切帧；
+            #   失败时撤掉登记并重置这条流，否则它会以「半个请求」的状态
+            #   挂在连接上（服务端一直等剩下的 body，直到超时）。
+            try:
+                self._send_body(sid, body, timeout)
+            except BaseException:
+                with self._state_lock:
+                    self._pending.pop(sid, None)
+                    try:
+                        self.conn.reset_stream(sid)
+                    except h2.exceptions.H2Error:
+                        pass
+                raise
 
         # ── 阶段二：等读线程把结果送回来 ────────────────────────
         # wait() 返回 False 表示超时
@@ -785,6 +897,11 @@ class _H2Session:
         resp_body = b''.join(pending.body_parts)
         resp_headers = pending.headers
         decoded = _decode_body(resp_body, _header_val(resp_headers, 'content-encoding'))
+        if decoded is None:
+            raise RuntimeError(
+                '响应体解压失败（Content-Encoding=%s）'
+                % _header_val(resp_headers, 'content-encoding')
+            )
 
         # 只有真的解压过（返回的不是同一个对象），才把 content-encoding 头去掉。
         # 否则浏览器会拿未压缩的内容去解压，直接白屏。
@@ -979,6 +1096,11 @@ def request(
             sess = pool.get(url_host, ech_bytes)
             resp = sess.request(url_host, path, method, headers, body, cfg.read_timeout)
             return resp, sess.ip, sess.ech_ok
+        except TimeoutError as e:
+            # ★ 超时不重试。Discourse 的长轮询就是故意挂着不返回，
+            #   重试 3 次会把 60s 的等待放大成 180s，页面看起来完全卡死。
+            #   会话本身没坏，只是这条流回得晚，不必 discard。
+            raise RuntimeError(f'{url_host} 请求超时: {e}') from e
         except (OSError, ssl.SSLError, h2.exceptions.H2Error) as e:
             # 会话可能已坏，丢掉它，下一轮换一条
             last_err = e

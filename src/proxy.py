@@ -133,6 +133,9 @@ HOP_BY_HOP = {
 MAX_HEADER = 64 * 1024
 # 大块读：浏览器上传请求体（如 Turnstile 的 35KB POST）时少跑几轮
 RECV_SIZE = 64 * 1024
+# h1 请求体上限。与 h2 那边的 MAX_H2_BODY 对齐：正常请求远小于它，
+# 但不能让一个不发 chunk 结束块的客户端把内存吃光。
+MAX_H1_BODY = 16 * 1024 * 1024
 
 
 class Request:
@@ -178,18 +181,24 @@ def _read_headers(sock: ssl.SSLSocket, buf: bytes) -> tuple[list[str], bytes]:
 def _read_body(sock: ssl.SSLSocket, rest: bytes, headers: list[tuple[str, str]]) -> tuple[bytes, bytes]:
     low = {k.lower(): v for k, v in headers}
     if (low.get('transfer-encoding') or '').lower() == 'chunked':
-        chunks, buf = [], rest
+        chunks, buf, received = [], rest, 0
         while True:
             while b'\r\n' not in buf:
                 more = sock.recv(RECV_SIZE)
                 if not more:
-                    return b''.join(chunks), b''
+                    raise ConnectionError('chunked 请求体被截断')
                 buf += more
+                if len(buf) > MAX_HEADER:
+                    raise ValueError('chunk 长度行过长')
             line, _, buf = buf.partition(b'\r\n')
             try:
                 size = int(line.split(b';')[0], 16)
             except ValueError:
-                break
+                # ★ 不能 break：静默丢字节会让 keep-alive 上的下一个请求错位
+                raise ValueError(f'非法的 chunk 长度: {line!r}') from None
+            if size < 0:
+                # int(b'-5', 16) 是合法的，但负 chunk 会让缓冲区倒着切
+                raise ValueError(f'非法的 chunk 长度: {line!r}')
             if size == 0:
                 # chunked 结束块后面还可能跟 trailer 头，必须以空行结束。
                 # 不吃完的话，残留会污染 keep-alive 上的下一个请求。
@@ -197,33 +206,47 @@ def _read_body(sock: ssl.SSLSocket, rest: bytes, headers: list[tuple[str, str]])
                     while b'\r\n' not in buf:
                         more = sock.recv(RECV_SIZE)
                         if not more:
-                            return b''.join(chunks), b''
+                            raise ConnectionError('chunked trailer 被截断')
                         buf += more
+                        if len(buf) > MAX_HEADER:
+                            raise ValueError('chunked trailer 行过长')
                     line, _, buf = buf.partition(b'\r\n')
                     if not line:  # 空行 = trailer 结束
                         return b''.join(chunks), buf
+            received += size
+            if received > MAX_H1_BODY:
+                raise ValueError(f'请求体超过上限 {MAX_H1_BODY} 字节')
             while len(buf) < size + 2:
                 more = sock.recv(RECV_SIZE)
                 if not more:
-                    break
+                    raise ConnectionError('chunked 请求体被截断')
                 buf += more
             chunks.append(buf[:size])
             buf = buf[size + 2 :]
+
     cl = low.get('content-length')
     need = 0
     if cl:
         # 不要用 isdigit() 判断：'²'.isdigit() 是 True，但 int('²') 会抛。
-        # 服务器确实可能发奇怪的 Content-Length，解析失败就当没有。
         try:
             need = int(cl)
         except ValueError:
-            need = 0
+            # ★ 不能当 0 处理：那样 body 会留在 rest 里，被当成下一个
+            #   keep-alive 请求的开头（请求错位）。直接拒绝这条连接。
+            raise ValueError(f'非法的 Content-Length: {cl!r}') from None
+    if need < 0:
+        # 负数同样会让 rest 里的 body 漏到下一个请求
+        raise ValueError(f'非法的 Content-Length: {cl!r}')
+    if need > MAX_H1_BODY:
+        raise ValueError(f'请求体超过上限 {MAX_H1_BODY} 字节')
     if need > 0:
         buf = rest
         while len(buf) < need:
             more = sock.recv(RECV_SIZE)
             if not more:
-                break
+                # ★ 不能返回短 body：上游会收到被截断的内容，
+                #   而且是一个“看起来成功”的请求
+                raise ConnectionError('请求体被截断')
             buf += more
         return buf[:need], buf[need:]
     return b'', rest
@@ -376,9 +399,11 @@ def _fetch_upstream(
 # 光排队就 3 秒多。换成 h2 后浏览器用一条连接并发所有请求，几乎消除排队。
 #
 # 【并发模型】
-#   读线程（handle 所在线程）  → 收帧、组装请求、丢给线程池
-#   线程池（几个工作线程）   → 调 transport 转发、回写响应
-#   两者共享 h2 连接对象，用 state_lock 保护；socket 写用 send_lock。
+#   读线程（handle 所在线程）   → 收帧、组装请求、丢给线程池
+#   线程池（几个工作线程）    → 调 transport 转发、回写响应
+#   写线程（h2-writer）      → 从队列取帧、独占 socket 发送
+#   三者共享 h2 连接对象：state_lock 保护结构状态，帧必须"锁内入队"
+#   才能保证发送顺序（sendall 已移到写线程，不再阻塞读锁）。
 #
 # 【发送流控】
 # h2 规定发送方要等接收方给窗口（WINDOW_UPDATE）。大响应会被卡住，
@@ -480,21 +505,53 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
         config=h2.config.H2Configuration(client_side=False, header_encoding='utf-8')
     )
     state_lock = threading.Lock()    # 保护 conn 的结构性状态
-    send_lock = threading.Lock()     # 串行化 socket 写，防止帧交错
     window_event = threading.Event()  # 任一窗口更新就唤醒等待者
     streams: dict[int, _H2ReqState] = {}
     closing = threading.Event()
+    # 帧的发送队列 + 唯一写线程。
+    # ★ 不在 state_lock 内直接 sendall：客户端读得慢时 sendall 会阻塞，
+    #   而读线程也要拿 state_lock，结果连 WINDOW_UPDATE 都读不进来，
+    #   整条连接卡到 socket 超时。改成「锁内入队、单线程按序发送」，
+    #   帧顺序由队列保证，读线程不再被写阻塞。
+    write_queue: queue.Queue[bytes | None] = queue.Queue()
 
-    def _flush_locked() -> None:
-        '''把累积的帧写出去（调用时须持 state_lock）。'''
+    def _writer() -> None:
+        '''唯一的 socket 写线程：从队列取帧并按顺序发出去。'''
+        while True:
+            data = write_queue.get()
+            if data is None:
+                return
+            try:
+                tls.sendall(data)
+            except (OSError, ssl.SSLError) as e:
+                log.debug('h2 写失败，关闭连接: %s', e)
+                closing.set()
+                window_event.set()
+                # ★ 必须真的关掉 socket：读线程还阻塞在 tls.recv，
+                #   只置 closing 它看不到，要等下一个 read_timeout（60s）
+                #   才醒，期间连接和线程都白占着。关掉 socket 能让 recv
+                #   立刻抛 OSError 返回。
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+                return
+
+    threading.Thread(target=_writer, name='h2-writer', daemon=True).start()
+
+    def _queue_locked() -> None:
+        '''把累积的帧放进发送队列（调用时须持 state_lock）。
+
+        入队不能离开锁：否则两个线程可能把自己的帧乱序塞进队列。
+        入队本身是非阻塞的，所以不会像 sendall 那样卡住读线程。
+        '''
         data = conn.data_to_send()
         if data:
-            with send_lock:
-                tls.sendall(data)
+            write_queue.put(data)
 
     conn.initiate_connection()
     with state_lock:
-        _flush_locked()
+        _queue_locked()
 
     def _send_simple(stream_id: int, status: int, message: str) -> None:
         '''发一个纯文本的错误响应。'''
@@ -513,7 +570,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     end_stream=False,
                 )
                 conn.send_data(stream_id, body, end_stream=True)
-                _flush_locked()
+                _queue_locked()
             except h2.exceptions.H2Error:
                 pass
 
@@ -548,7 +605,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     except h2.exceptions.H2Error:
                         return  # 流已被对端重置，没必要继续
                     pos += len(chunk)
-                    _flush_locked()
+                    _queue_locked()
                     continue
                 # 窗口用尽：在锁内清标记，然后到锁外去等
                 window_event.clear()
@@ -604,7 +661,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 except h2.exceptions.H2Error as e:
                     log.debug('发送响应头失败 stream=%s: %s', stream_id, e)
                     return
-                _flush_locked()
+                _queue_locked()
             if resp.body:
                 _send_body(stream_id, resp.body)
 
@@ -677,12 +734,13 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         streams.pop(ev.stream_id, None)
                     elif isinstance(ev, h2.events.WindowUpdated):
                         window_event.set()
-                _flush_locked()
+                _queue_locked()
     except (OSError, ssl.SSLError) as e:
         log.debug('h2 连接结束: %s', e)
     finally:
         closing.set()
         window_event.set()  # 唤醒还在等窗口的发送线程
+        write_queue.put(None)  # 让写线程退出（排在已入队的帧后面）
         # 注意：不要 shutdown 全局池。这条连接结束了，
         # 但其他 h2 连接可能还在用它。
         # 池里都是 daemon 线程，进程退出时系统会自动清理。
@@ -855,6 +913,15 @@ def serve(
     # 不用再受 HTTP/1.1 「同一域名最多 6 连接」的限制。
     # 老客户端不支持 h2 时自动退回 http/1.1。
     ctx.set_alpn_protocols(['h2', 'http/1.1'])
+
+    # ★ 监听 0.0.0.0 / :: 等于把「本地终结代理」暴露到整个局域网：
+    #   代理本身没有任何认证，同网段任何人都能借它访问被接管的站点。
+    #   默认值是回环地址，只有用户手动配成通配地址才会走到这里。
+    if cfg.listen_host in ('0.0.0.0', '::', ''):
+        log.warning(
+            '监听 %s 会把本代理暴露到局域网（无认证），建议改成回环地址',
+            cfg.listen_host or '(空)',
+        )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

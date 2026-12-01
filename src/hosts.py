@@ -88,6 +88,30 @@ def strip_block(lines: list[str]) -> list[str]:
     return lines[:i] + lines[j + 1 :]
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    '''原子替换 hosts：先写同目录临时文件，再用 os.replace 换过去。
+
+    ★ 为什么不能直接 write_text 覆盖：
+      hosts 是系统关键文件。write_text 先截断再写，写到一半崩溃/断电/
+      被强杀，磁盘上就剩下空文件或半截内容——那是整机 DNS 失效，
+      影响远超本工具本身。os.replace 在同一卷上是原子的：
+      要么旧内容，要么新内容，不存在“半截”的中间态。
+    '''
+    tmp = path.with_name(f'{path.name}.linuxdo-tmp')
+    try:
+        with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def apply(domains: list[str], ip: str) -> tuple[bool, str]:
     '''写入 hosts。返回 (是否成功, 说明)。'''
     if not is_admin():
@@ -102,7 +126,7 @@ def apply(domains: list[str], ip: str) -> tuple[bool, str]:
         lines.pop()
     new = '\n'.join(lines + ([''] if lines else []) + block) + '\n'
     try:
-        path.write_text(new, 'utf-8', errors='surrogateescape')
+        _write_atomic(path, new)
     except OSError as e:  # 不只 PermissionError：磁盘满/文件被锁也会失败
         return False, f'写入 {path} 失败：{e}'
     return True, f'已写入 {len(domains)} 条记录 → {ip}'
@@ -120,7 +144,7 @@ def revert() -> tuple[bool, str]:
         return True, 'hosts 中没有本工具的记录'
     new = '\n'.join(strip_block(lines)) + '\n'
     try:
-        path.write_text(new, 'utf-8', errors='surrogateescape')
+        _write_atomic(path, new)
     except OSError as e:
         return False, f'写入 {path} 失败：{e}'
     return True, '已从 hosts 移除本工具的记录'

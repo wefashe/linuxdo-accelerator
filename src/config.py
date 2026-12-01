@@ -36,6 +36,7 @@ import base64
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
@@ -51,6 +52,13 @@ log = logging.getLogger(__name__)
 # 属于纯浪费，缓存起来只算一次。
 _data_dir_cache: Path | None = None
 _log_dir_cache: Path | None = None
+
+# 域名合法性检查。配置是明文可改的，而 proxy_domains 会直接写进系统 hosts
+# 和证书 SAN——一条带换行的“域名”能往 hosts 里注入任意行。所以在入口挡掉。
+_DOMAIN_RE = re.compile(
+    r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    r'(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+)
 
 
 def data_dir() -> Path:
@@ -385,7 +393,13 @@ def load_config(path: Path | None = None) -> Config:
             continue  # 不认识的字段直接忽略（兼容旧版本配置）
         default = getattr(defaults, k)
 
-        if default is not None:  # None 表示可选字段（如 hosts_ip），不做类型校验
+        if default is None:
+            # 可选字段（当前只有 hosts_ip: str | None）：允许 null 或字符串。
+            # 不校验的话，写成数字/列表会一路传到 hosts 写入与证书 SAN
+            if v is not None and not isinstance(v, str):
+                log.warning('配置项 %s 的值不合理，已忽略（保留默认）', k)
+                continue
+        else:
             if isinstance(default, bool):
                 # ★ bool 必须单独判断：Python 里 True/False 也是 int，
                 #   如果按 int 判断，"verify_upstream": 1 会被当成合法值。
@@ -408,6 +422,22 @@ def load_config(path: Path | None = None) -> Config:
                 continue
 
         values[k] = v
+
+    # ★ 接管的域名还要过一道合法性检查。它们会被写进系统 hosts，
+    # 也会进证书 SAN；不合法的项（含换行、空格、通配符）必须挡掉。
+    raw_domains = values.get('proxy_domains')
+    if isinstance(raw_domains, list):
+        clean: list[str] = []
+        for d in raw_domains:
+            t = d.strip().lower().rstrip('.')
+            if _DOMAIN_RE.match(t):
+                clean.append(t)
+            else:
+                log.warning('配置项 proxy_domains 含非法域名，已忽略：%r', d)
+        if clean:
+            values['proxy_domains'] = clean
+        else:
+            values.pop('proxy_domains')
 
     cfg = Config(**values)  # type: ignore[arg-type]
 
@@ -458,12 +488,20 @@ class EchProvider:
         self._load()
 
     def _load(self) -> None:
-        '''启动时从磁盘读入缓存（这样重启后不用重新查）。'''
+        '''启动时从磁盘读入缓存（这样重启后不用重新查）。
+
+        ★ 必须校验顶层是 dict：缓存文件是明文，用户可能手改或写坏。
+          以前只吞 JSONDecodeError，文件内容是 `[]` 时
+          self._cache.get() 会抛 AttributeError，而调用点不在
+          _fetch_upstream 的 try 里，结果每个请求都 500，
+          只能手动删缓存文件才能恢复。
+        '''
         if self.cache_path.exists():
             try:
-                self._cache = json.loads(self.cache_path.read_text('utf-8'))
+                data = json.loads(self.cache_path.read_text('utf-8'))
             except (json.JSONDecodeError, OSError):
-                self._cache = {}
+                data = {}
+            self._cache = data if isinstance(data, dict) else {}
 
     def _save(self) -> None:
         '''把缓存写回磁盘。写失败不影响运行（内存里还有）。'''
@@ -481,7 +519,8 @@ class EchProvider:
           bytes = 真的 ECH 配置
         '''
         item = self._cache.get(host)
-        if not item:
+        # 条目也必须是 dict：单个域名的缓存值坏了不影响其他域名
+        if not isinstance(item, dict):
             return None
         if time.time() > item.get('expires', 0):
             log.debug('ECH 缓存 %s 已过期', host)
