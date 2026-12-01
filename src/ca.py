@@ -89,7 +89,7 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
 
     # 首次运行（或文件被删）才会走到这里，值得提示一句：
     # 新生成了 CA，意味着要重新往系统信任库装一次。
-    log.info('已生成新的根证书（%s）', CA_CERT)
+    log.debug('已生成新的根证书（%s）', CA_CERT)
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name(

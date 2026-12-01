@@ -173,7 +173,7 @@ def cmd_start(a: argparse.Namespace) -> int:
         return 1
 
     try:
-        proxy.serve(cfg, prov, cert_dir, on_ready=lambda addr: log.info('已就绪：%s', addr))
+        proxy.serve(cfg, prov, cert_dir, on_ready=lambda _addr: log.info('已就绪'))
     except (OSError, RuntimeError) as e:
         winerr = getattr(e, 'winerror', None)
         if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):

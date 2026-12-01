@@ -191,7 +191,7 @@ def serve_control(cfg: config.Config, on_stop):
         try:
             srv.bind(('127.0.0.1', 0))
             port = srv.getsockname()[1]
-            log.info('控制端口 %s 被占用，改用 %s', cfg.control_port, port)
+            log.debug('控制端口 %s 被占用，改用 %s', cfg.control_port, port)
         except OSError as e:
             srv.close()
             log.error('无法绑定任何控制端口: %s', e)

@@ -210,8 +210,15 @@ def _read_body(sock: ssl.SSLSocket, rest: bytes, headers: list[tuple[str, str]])
             chunks.append(buf[:size])
             buf = buf[size + 2 :]
     cl = low.get('content-length')
-    if cl and cl.isdigit():
-        need = int(cl)
+    need = 0
+    if cl:
+        # 不要用 isdigit() 判断：'²'.isdigit() 是 True，但 int('²') 会抛。
+        # 服务器确实可能发奇怪的 Content-Length，解析失败就当没有。
+        try:
+            need = int(cl)
+        except ValueError:
+            need = 0
+    if need > 0:
         buf = rest
         while len(buf) < need:
             more = sock.recv(RECV_SIZE)
@@ -859,9 +866,11 @@ def serve(
     srv.settimeout(0.5)
     # 证书文件名对用户是有用的：万一要手动导入到 Firefox / 其他证书库，
     # 需要知道具体是哪个文件。路径太长，只打文件名。
-    log.info('服务器证书：%s', chain_path.name)
+    # 控制台只说用户能理解的：接了哪些站点、已就绪。
+    # 证书文件名、监听地址这类参数只进文件日志。
+    log.debug('服务器证书：%s', chain_path)
     log.info('接管域名：%s', ', '.join(cfg.proxy_domains))
-    log.info('正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
+    log.debug('正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
     if on_ready:
         on_ready(f'{cfg.listen_host}:{cfg.listen_port}')
 
@@ -872,7 +881,7 @@ def serve(
 
     def _on_ctrl(event: int) -> bool:
         if event in (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN):
-            log.info('收到停止信号（事件 %d），正在退出…', event)
+            log.info('正在停止…')
 
             # ★★ 顺序至关重要：先清理，再通知主线程退出。
             #

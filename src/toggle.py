@@ -31,10 +31,10 @@ def _cleanup() -> None:
     '''还原 hosts 并删除控制通道的临时文件。失败只记日志，不阻断退出。'''
     ok, msg = hosts.revert()
     if ok:
-        log.info('已还原 hosts（%s）', msg)
+        log.info('已恢复原来的网络设置')
     else:
         # 失败时不能也打“已还原”——那种日志会把排错带入坑里
-        log.error('还原 hosts 失败：%s', msg)
+        log.error('恢复网络设置失败：%s', msg)
     instance.cleanup_files()
 
 
@@ -62,9 +62,12 @@ def start(cfg: config.Config) -> int:
 
     ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
     if not ok:
-        notice.error(f'无法修改 hosts 文件。\n\n{msg}')
+        # msg 是底层原因（如“需要管理员权限”），对用户太术语，换成能操作的提示
+        log.error('接管域名失败：%s', msg)
+        notice.error('无法完成设置，请以管理员身份运行后重试。')
         return 1
-    log.info('hosts 已接管（%s）', msg)
+    # msg 里带内网 IP（如 127.211.73.84），对用户没意义，只说接了几个站
+    log.info('已接管 %d 个网站', len(cfg.proxy_domains))
 
     provider = config.EchProvider(cfg)
 
@@ -83,8 +86,8 @@ def start(cfg: config.Config) -> int:
         # 没有控制通道就无法被“下次双击”停掉，会变成一个只能靠任务管理器
         # 结束的僵尸实例——宁可本次不启动。
         notice.error(
-            '无法建立控制通道，已取消启动。\n\n'
-            '否则会产生一个无法正常关闭的实例。'
+            '内部通信初始化失败，已取消启动。\n\n'
+            '否则程序将无法正常关闭。'
         )
         return 1
     # 关闭控制台窗口 / Ctrl+C 由 proxy.serve 统一注册的系统事件处理，
@@ -102,12 +105,14 @@ def start(cfg: config.Config) -> int:
         winerr = getattr(e, 'winerror', None)
         if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):
             notice.error(
-                f'无法监听 {cfg.listen_host}:{cfg.listen_port}，端口被其他程序占用。\n\n'
+                f'端口 {cfg.listen_port} 已被其他程序占用。\n\n'
                 '常见占用者：Steam++ / Watt Toolkit 等加速器。\n'
                 '请先关闭它们的「系统加速」功能后重试。'
             )
         else:
-            notice.error(f'代理启动失败：{type(e).__name__}: {e}')
+            # 异常类名/原始错误只进日志，弹窗给一句人能看懂的话
+            log.error('代理启动失败：%s: %s', type(e).__name__, e)
+            notice.error('启动失败。详细信息已写入日志文件。')
         return 1
     finally:
         _cleanup()
@@ -132,13 +137,15 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
         # 常驻进程没能自己清理（崩溃残留），需要管理员权限兜底
         if need_admin and not elevate.is_admin():
             if not elevate.relaunch_as_admin(['--stop']):
-                notice.error('需要管理员权限才能还原 hosts 文件。\n\n已取消。')
+                notice.error('需要管理员权限才能恢复网络设置。\n\n已取消。')
                 return 1
             return 0  # 已提权重启，本进程退出
         ok, msg = hosts.revert()
-        log.info('兜底还原 hosts（%s）', msg)
-        if not ok:
-            notice.error(f'还原 hosts 失败。\n\n{msg}')
+        if ok:
+            log.info('已恢复网络设置')
+        else:
+            log.error('恢复网络设置失败：%s', msg)
+            notice.error('无法恢复网络设置，请以管理员身份运行后重试。')
             return 1
     instance.cleanup_files()
 
@@ -146,13 +153,13 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
     # 不提示的话用户会以为已经彻底关了。
     if instance.is_running(cfg) and not stopped:
         notice.warn(
-            'hosts 已还原，但无法通知正在运行的代理进程停止（控制令牌不匹配）。\n\n'
-            '请在任务管理器中结束 linux-accel 进程，\n否则它会继续占用 443 端口。'
+            '设置已恢复，但后台程序仍在运行。\n\n'
+            '请在任务管理器中结束本程序，\n否则下次开启时可能失败。'
         )
         return 1
 
     if not quiet:
-        notice.info('加速已关闭\n\nhosts 已还原，浏览恢复原样。' if stopped else '加速已关闭。')
+        notice.info('加速已关闭\n\n网络设置已恢复，浏览恢复正常。' if stopped else '加速已关闭。')
     return 0
 
 
@@ -161,7 +168,7 @@ def uninstall(cfg: config.Config) -> int:
     # 撤 hosts 和删证书都需要管理员，否则会默默失败、用户以为已还原
     if not elevate.is_admin():
         if not elevate.relaunch_as_admin(['--uninstall']):
-            notice.error('一键还原需要管理员权限（修改 hosts + 删除根证书）。\n\n已取消。')
+            notice.error('一键还原需要管理员权限（修改系统设置 + 删除根证书）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
 
@@ -169,7 +176,7 @@ def uninstall(cfg: config.Config) -> int:
     cert_dir = config.data_dir() / 'certs'
     ok = ca.uninstall_ca(cert_dir)
     if ok:
-        notice.info('已彻底还原\n\n代理已停止、hosts 已恢复、根证书已移除。')
+        notice.info('已彻底还原\n\n程序已停止、网络设置已恢复、根证书已移除。')
     else:
         notice.error(
         '根证书卸载失败，请手动从「受信任的根证书颁发机构」中删除 LinuxDo Accelerator Local CA。'
@@ -202,7 +209,7 @@ def toggle(cfg: config.Config) -> int:
 
     if not elevate.is_admin():
         if not elevate.relaunch_as_admin([]):
-            notice.error('开启加速需要管理员权限（安装根证书 + 修改 hosts）。\n\n已取消。')
+            notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
     return start(cfg)
