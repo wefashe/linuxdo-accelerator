@@ -18,11 +18,15 @@ VSVersionInfo(
                     '080404B0',
                     [
                         StringStruct('CompanyName', 'LinuxDo Accelerator'),
-                        StringStruct('FileDescription', 'LinuxDo 加速器 - 本地 ECH 加速代理'),
+                        # 任务管理器的「名称」列读的就是 FileDescription，
+                        # 太长会显示成一大串，几个进程并排时更难分辨。
+                        # 简短明确即可，详细信息放在 ProductName / 注释里。
+                        StringStruct('FileDescription', 'LinuxDo加速器'),
                         StringStruct('FileVersion', '0.1.0'),
                         StringStruct('InternalName', 'LinuxDo加速器'),
                         StringStruct('OriginalFilename', 'LinuxDo加速器.exe'),
                         StringStruct('ProductName', 'LinuxDo 加速器'),
+                        StringStruct('Comments', '本地 ECH 加速代理'),
                         StringStruct('ProductVersion', '0.1.0'),
                     ],
                 )

@@ -52,7 +52,9 @@ def _open_browser(url: str) -> None:
     '''
     try:
         os.startfile(url)  # type: ignore[attr-defined]  # 仅 Windows 有
-        log.info('已用默认浏览器打开 %s', url)
+        # 不用 INFO 告诉用户“我帮你开了浏览器”—— 浏览器已经弹到他眼前了，
+        # 再在控制台说一句只是冗余。真要查用日志文件里的 DEBUG。
+        log.debug('已用默认浏览器打开 %s', url)
         return
     except (OSError, AttributeError) as e:
         log.debug('os.startfile 不可用（%s），改用 webbrowser 模块', e)
@@ -62,11 +64,12 @@ def _open_browser(url: str) -> None:
         import webbrowser
 
         if webbrowser.open(url):
-            log.info('已用默认浏览器打开 %s', url)
+            log.debug('已用默认浏览器打开 %s', url)
             return
     except Exception as e:  # noqa: BLE001  # 打开浏览器失败不该影响代理运行
         log.debug('webbrowser 打开失败: %s', e)
 
+    # 只有真的打不开时才值得占用控制台一行：让用户知道需要自己手点
     log.warning('无法自动打开浏览器，请手动访问 %s', url)
 
 
@@ -206,7 +209,9 @@ def start(cfg: config.Config) -> int:
     # 它会打断 accept 让主线程走到下面的 finally
     def _ready(addr: str) -> None:
         log.info('已就绪，现在可以访问 https://linux.do')
-        log.info('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
+        # 窗口右上角就有叉、按 Ctrl+C 也能停，这些用户自己会试出来。
+        # 而且 “hosts” 是技术细节，弹出消息里早就不提了，日志也一并降下去。
+        log.debug('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
         # ★ 放后台线程：on_ready 是主线程在 accept 循环之前调的，
         # os.startfile 偶尔会被安全软件 hook 扫描、或首次打开 https 时
         # 弹「选择应用」对话框，一阻塞就把 accept 拖住了。
