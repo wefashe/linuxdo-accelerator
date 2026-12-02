@@ -58,7 +58,7 @@ def _open_browser(url: str) -> None:
         log.debug('已用默认浏览器打开 %s', url)
         return
     except (OSError, AttributeError) as e:
-        log.debug('os.startfile 不可用（%s），改用 webbrowser 模块', e)
+        log.debug('[browser] os.startfile 不可用（%s），改用 webbrowser 模块', e)
 
     # 降级：webbrowser 在 Windows 上也会调 ShellExecute
     try:
@@ -68,7 +68,7 @@ def _open_browser(url: str) -> None:
             log.debug('已用默认浏览器打开 %s', url)
             return
     except Exception as e:  # noqa: BLE001  # 打开浏览器失败不该影响代理运行
-        log.debug('webbrowser 打开失败: %s', e)
+        log.debug('[browser] webbrowser 打开失败: %s', e)
 
     # 只有真的打不开时才值得占用控制台一行：让用户知道需要自己手点
     log.warning('无法自动打开浏览器，请手动访问 %s', url)
@@ -233,7 +233,7 @@ def start(cfg: config.Config) -> int:
 
     # 到这里已经是管理员进程了，才创建控制台——避免提权前后各闪一个窗口
     stream = notice.ensure_console()
-    log.debug('start: ensure_console -> 控制台流=%s（False 表示日志只落文件）', stream is not None)
+    log.debug('[start] ensure_console -> 控制台流=%s（False 表示日志只落文件）', stream is not None)
     config.milestone(2, 7, '控制台', user_visible=stream is not None)
     if stream is not None:
         config.configure_logging(config.is_verbose(), console_stream=stream)
@@ -261,7 +261,7 @@ def start(cfg: config.Config) -> int:
         # msg 是底层原因（如“需要管理员权限”），对用户太术语，换成能操作的提示
         config.milestone(5, 7, 'hosts', ok=False,
                          domains=len(cfg.proxy_domains), reason=msg)
-        log.debug('接管域名失败：%s', msg)
+        log.debug('[start] 接管域名失败：%s', msg)
         notice.error('无法完成设置，请以管理员身份运行后重试。')
         return 1
     config.milestone(5, 7, 'hosts', ok=True,
@@ -278,7 +278,7 @@ def start(cfg: config.Config) -> int:
         try:
             _cleanup()
         except Exception as e:  # noqa: BLE001
-            log.debug('停止时清理失败：%s', e, exc_info=True)
+            log.debug('[start] 停止时清理失败：%s', e, exc_info=True)
         os._exit(0)
 
     ctrl = instance.serve_control(cfg, on_stop)
@@ -300,14 +300,31 @@ def start(cfg: config.Config) -> int:
         log.info('已就绪，现在可以访问 https://linux.do')
         # 窗口右上角就有叉、按 Ctrl+C 也能停，这些用户自己会试出来。
         # 而且 “hosts” 是技术细节，弹出消息里早就不提了，日志也一并降下去。
-        log.debug('关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
+        log.debug('[start] 关闭本窗口或按 Ctrl+C 即可停止，并自动还原 hosts')
+
+        def _open_when_ready() -> None:
+            '''等默认首页预热完再开浏览器。
+
+            ★ 为什么必须等：预热和首屏会抢同一批 DoH / TLS 资源。
+              不等的话，浏览器一打开就开始冷启动（自己解析 + 选 IP + 握手），
+              预热的成果全被白白浪费。等它建好会话，首屏直接命中。
+            ★ 为什么要带超时：预热可能因网络故障全失败，不能把用户
+              永远卡在“已就绪但没反应”的状态。超时也照样打开浏览器。
+            '''
+            ok = proxy.wait_home_warmed(timeout=5.0)
+            log.debug(
+                '[start] 默认首页预热%s，%s浏览器',
+                '完成' if ok else '超时（首屏会自己建会话）',
+                '打开' if ok else '仍然打开',
+            )
+            _open_browser('https://linux.do')
+
         # ★ 放后台线程：on_ready 是主线程在 accept 循环之前调的，
         # os.startfile 偶尔会被安全软件 hook 扫描、或首次打开 https 时
         # 弹「选择应用」对话框，一阻塞就把 accept 拖住了。
         # 浏览器晚开一两秒无所谓，但代理不能因此不接新连接。
         threading.Thread(
-            target=_open_browser,
-            args=('https://linux.do',),
+            target=_open_when_ready,
             name='open-browser',
             daemon=True,
         ).start()
@@ -425,7 +442,7 @@ def toggle(cfg: config.Config) -> int:
     is_admin = elevate.is_admin()
     is_dev = notice.is_dev_run()
     log.debug(
-        '状态检测：实例运行中=%s hosts 有残留=%s 是否管理员=%s 是否开发场景=%s',
+        '[toggle] 状态检测：实例运行中=%s hosts 有残留=%s 是否管理员=%s 是否开发场景=%s',
         running, dirty, is_admin, is_dev,
     )
 
@@ -436,7 +453,7 @@ def toggle(cfg: config.Config) -> int:
         # ★ 刻意不弹窗：用户的意图就是「切过去」，窗口已经到眼前了，
         #   再叠一个「加速已在运行」的对话框只是多余打扰（还会挡住刚置顶的
         #   那个窗口）。提示只写日志。
-        log.debug('决策：已有实例在运行 → 置顶它并退出，不关闭')
+        log.debug('[toggle] 决策：已有实例在运行 → 置顶它并退出，不关闭')
         if instance.request_focus(cfg):
             log.info('加速器已在运行，已把它切换到前台')
         else:
@@ -449,7 +466,7 @@ def toggle(cfg: config.Config) -> int:
     if dirty:
         # ★ hosts 里有我们的块但没有实例在跑（上次被强杀）：清理残留。
         #   这时没有实例可置顶，清理是唯一合理的动作。
-        log.debug('决策：hosts 有残留但无实例 → 清理残留')
+        log.debug('[toggle] 决策：hosts 有残留但无实例 → 清理残留')
         return stop(cfg, need_admin=True)
 
     if not is_admin:
@@ -485,22 +502,22 @@ def toggle(cfg: config.Config) -> int:
             except OSError:
                 start_offset = 0
 
-            log.debug('决策：终端（开发）场景 —— 子进程只写文件，由本窗口转发显示，offset=%s', start_offset)
+            log.debug('[toggle] 决策：终端（开发）场景 —— 子进程只写文件，由本窗口转发显示，offset=%s', start_offset)
             if not elevate.relaunch_as_admin(['--quiet']):
-                log.debug('决策：用户取消了管理员授权（终端场景）')
+                log.debug('[toggle] 决策：用户取消了管理员授权（终端场景）')
                 notice.error('开启加速需要管理员权限（会修改系统设置）。\n\n已取消。')
                 return 1
-            log.debug('决策：管理员子进程已启动，开始转发它的日志')
+            log.debug('[toggle] 决策：管理员子进程已启动，开始转发它的日志')
             return _tail_and_wait(cfg, start_offset)
         # 双击 exe：无控制台，让子进程自己 AllocConsole 开一个窗口，
         # 用户能看到进度，关闭窗口即停止并还原。
-        log.debug('决策：双击启动 —— 交给提权后的子进程自己开日志窗口')
+        log.debug('[toggle] 决策：双击启动 —— 交给提权后的子进程自己开日志窗口')
         if not elevate.relaunch_as_admin([]):
-            log.debug('决策：用户取消了管理员授权（双击场景）')
+            log.debug('[toggle] 决策：用户取消了管理员授权（双击场景）')
             notice.error('开启加速需要管理员权限（会修改系统设置）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
-    log.debug('决策：已是管理员 —— 直接启动加速')
+    log.debug('[toggle] 决策：已是管理员 —— 直接启动加速')
     return start(cfg)
 
 

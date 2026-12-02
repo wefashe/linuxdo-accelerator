@@ -106,24 +106,24 @@ def acquire() -> bool:
         if already:
             if handle:
                 kernel32.CloseHandle(handle)
-            log.debug('互斥体已存在，说明已有实例在运行')
+            log.debug('[instance] 互斥体已存在，说明已有实例在运行')
             return False
 
         if not handle:
             # 创建失败（句柄为 NULL）：放行，但不假装自己拿到了锁
             # 技术细节（GetLastError 码）只进文件，用户看不懂也做不了什么
             log.debug(
-                '创建单实例互斥体失败（GetLastError=%s），本次不做互斥保护',
+                '[instance] 创建单实例互斥体失败（GetLastError=%s），本次不做互斥保护',
                 kernel32.GetLastError(),
             )
             return True
 
         _handle = handle
-        log.debug('已获得单实例互斥体')
+        log.debug('[instance] 已获得单实例互斥体')
         return True
     except (AttributeError, OSError) as e:
         # 拿不到锁不该让程序完全不能用：放行，但留下记录
-        log.debug('单实例锁不可用（%s），本次不做互斥保护', e)
+        log.debug('[instance] 单实例锁不可用（%s），本次不做互斥保护', e)
         return True
 
 
@@ -180,7 +180,7 @@ def send_stop(cfg: config.Config) -> bool:
             # （可能端口被别的程序占着，或它正卡在别处）。
             return b'bye' in s.recv(64)
     except OSError as e:
-        log.debug('发送停止指令失败: %s', e)
+        log.debug('[instance] 发送停止指令失败: %s', e)
         return False
 
 
@@ -205,7 +205,7 @@ def _focus_console() -> bool:
         kernel32.GetConsoleWindow.restype = ctypes.c_void_p
         hwnd = kernel32.GetConsoleWindow()
         if not hwnd:
-            log.debug('置顶：本进程没有控制台窗口，跳过')
+            log.debug('[instance] 置顶：本进程没有控制台窗口，跳过')
             return False
         SW_RESTORE = 9
         user32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
@@ -213,16 +213,16 @@ def _focus_console() -> bool:
         #   SW_RESTORE 恢复到屏幕上，只是没抢到焦点——仍算成功（return True），
         #   但日志要如实区分，否则排查“为什么没跳到前面”时会被误导。
         if user32.SetForegroundWindow(ctypes.c_void_p(hwnd)):
-            log.debug('已把控制台窗口提到前台 hwnd=0x%X', hwnd)
+            log.debug('[instance] 已把控制台窗口提到前台 hwnd=0x%X', hwnd)
         else:
             log.debug(
-                '控制台窗口已恢复，但 SetForegroundWindow 被前台锁定拒绝'
+                '[instance] 控制台窗口已恢复，但 SetForegroundWindow 被前台锁定拒绝'
                 ' hwnd=0x%X（可能只闪烁了任务栏）',
                 hwnd,
             )
         return True
     except (AttributeError, OSError) as e:
-        log.debug('置顶控制台失败: %s', e)
+        log.debug('[instance] 置顶控制台失败: %s', e)
         return False
 
 
@@ -239,7 +239,7 @@ def request_focus(cfg: config.Config) -> bool:
             s.settimeout(2)
             return b'ok' in s.recv(64)
     except OSError as e:
-        log.debug('发送置顶指令失败: %s', e)
+        log.debug('[instance] 发送置顶指令失败: %s', e)
         return False
 
 
@@ -270,12 +270,12 @@ def serve_control(cfg: config.Config, on_stop):
             srv.bind(('127.0.0.1', 0))
             port = srv.getsockname()[1]
             log.debug(
-                '控制端口 %s 被占用，改用随机端口 %s（该实例无法被主动停止）',
+                '[instance] 控制端口 %s 被占用，改用随机端口 %s（该实例无法被主动停止）',
                 cfg.control_port, port,
             )
         except OSError as e:
             srv.close()
-            log.debug('无法绑定任何控制端口: %s', e)
+            log.debug('[instance] 无法绑定任何控制端口: %s', e)
             return None
 
     # backlog 取小值就够：正常情况只会有一个客户端来发“停止”
@@ -309,7 +309,7 @@ def serve_control(cfg: config.Config, on_stop):
                         ok = _focus_console()
                         conn.sendall(b'ok\n' if ok else b'nohwnd\n')
                         log.debug(
-                            '收到置顶指令，结果=%s', 'ok' if ok else 'nohwnd（无控制台）'
+                            '[instance] 收到置顶指令，结果=%s', 'ok' if ok else 'nohwnd（无控制台）'
                         )
             except OSError:
                 pass
@@ -321,7 +321,7 @@ def serve_control(cfg: config.Config, on_stop):
 
     # daemon=True：这个线程只服务“停止”指令，不应阻止进程退出
     threading.Thread(target=loop, name='control', daemon=True).start()
-    log.debug('控制端口就绪 127.0.0.1:%s', port)
+    log.debug('[instance] 控制端口就绪 127.0.0.1:%s', port)
     return srv
 
 

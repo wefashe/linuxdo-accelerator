@@ -107,7 +107,7 @@ def register_ctrl_handler(on_event) -> bool:
             try:
                 return 1 if on_event(event) else 0
             except Exception as e:  # 回调里绝不能把异常抛回 C 代码
-                log.debug('控制台事件处理出错: %s', e)
+                log.debug('[proxy] 控制台事件处理出错: %s', e)
                 return 1
 
         handler = callback_type(_dispatch)
@@ -116,7 +116,7 @@ def register_ctrl_handler(on_event) -> bool:
         _ctrl_handler_refs.append(handler)  # 防止被 GC
         return True
     except (AttributeError, OSError, ValueError) as e:
-        log.debug('注册控制台事件失败: %s', e)
+        log.debug('[proxy] 注册控制台事件失败: %s', e)
         return False
 
 # 逐跳头，不能透传
@@ -500,7 +500,7 @@ def _fetch_raw_direct(
         timeout=cfg.raw_direct_timeout,
     )
     if _raw_direct_usable(resp):
-        log.debug('→ %s 直连 %s status=%d ip=%s', method, path, resp.status, ip)
+        log.debug('[proxy] → %s 直连 %s status=%d ip=%s', method, path, resp.status, ip)
         return resp, ip, acc
     _close_body_iter(resp)
     raise RuntimeError(f'raw 直连返回 {resp.status}（该 IP 不服务 raw）')
@@ -525,7 +525,7 @@ def _fetch_via_mirrors(
         req_host, req_path = _rewrite_mirror(host, path, cfg, idx)
 
         ech_bytes, src = _prefetch(req_host, cfg, provider)
-        log.debug('→ %s %s Host=%s ECH=%s', method, req_path, req_host, src)
+        log.debug('[proxy] → %s %s Host=%s ECH=%s', method, req_path, req_host, src)
         # 不再单独打“没有 ECH”的提示：上面 → 那行的 ECH 字段已经说明原因，
         # 而它会在每个请求上重复一遍，把日志刷满。
 
@@ -543,7 +543,7 @@ def _fetch_via_mirrors(
         except (RuntimeError, OSError, ssl.SSLError) as e:
             last_err = e
             if idx + 1 < tries:
-                log.debug('镜像 %s 失败（%s），换下一个', req_host, type(e).__name__)
+                log.debug('[mirror] %s 失败（%s），换下一个', req_host, type(e).__name__)
             continue
 
     if last_err is None:  # 理论上不会发生（tries >= 1）
@@ -579,7 +579,7 @@ def _fetch_upstream(
     if is_raw and 'token=' in path.lower():
         # 这条日志很有用：用户抱怨「私有仓库文件 404」时，
         # 先确认它有没有走到这个分支（走到了就说明没被镜像吃掉）。
-        log.debug('raw 带 token（私有仓库链接），只走直连，不回落镜像')
+        log.debug('[raw] 带 token（私有仓库链接），只走直连，不回落镜像')
         return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
 
     # ── ② 非 raw：单次转发 ───────────────────────────────
@@ -593,7 +593,7 @@ def _fetch_upstream(
         try:
             return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
         except (RuntimeError, OSError, ssl.SSLError) as e:
-            log.debug('raw 直连失败（%s），回落镜像', type(e).__name__)
+            log.debug('[raw] 直连失败（%s），回落镜像', type(e).__name__)
         return _fetch_via_mirrors(
             host, path, cfg, provider, method, headers, body, stream
         )
@@ -603,7 +603,7 @@ def _fetch_upstream(
             host, path, cfg, provider, method, headers, body, stream
         )
     except (RuntimeError, OSError, ssl.SSLError) as e:
-        log.debug('镜像全部失败（%s），尝试直连兜底', type(e).__name__)
+        log.debug('[raw] 镜像全部失败（%s），尝试直连兜底', type(e).__name__)
     return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
 
 
@@ -714,7 +714,7 @@ class _DaemonPool:
             try:
                 fn(*args)
             except Exception as e:  # noqa: BLE001
-                log.debug('线程池任务异常: %s', e)
+                log.debug('[proxy] 线程池任务异常: %s', e)
             finally:
                 dt = time.time() - t0
                 with self._lock:
@@ -848,7 +848,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             try:
                 tls.sendall(data)
             except (OSError, ssl.SSLError) as e:
-                log.debug('h2 写失败，关闭连接: %s', e)
+                log.debug('[proxy] h2 写失败，关闭连接: %s', e)
                 closing.set()
                 window_event.set()
                 # ★ 必须真的关掉 socket：读线程还阻塞在 tls.recv，
@@ -965,7 +965,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 window_event.clear()
 
             if time.time() > deadline:
-                log.debug('发送响应体超时 stream=%s（已发 %d/%d）', stream_id, pos, total)
+                log.debug('[proxy] 发送响应体超时 stream=%s（已发 %d/%d）', stream_id, pos, total)
                 return
             window_event.wait(timeout=30)
 
@@ -1008,7 +1008,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                             continue
                         window_event.clear()
                     if time.time() > deadline:
-                        log.debug('流式发送超时 stream=%s', stream_id)
+                        log.debug('[proxy] 流式发送超时 stream=%s', stream_id)
                         return sent
                     window_event.wait(timeout=30)
             ok = True
@@ -1087,7 +1087,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 size_col,
             )
             log.debug(
-                '    ↑ IP=%s ECH=%s 原始字节=%s Host=%s',
+                '[proxy]     ↑ IP=%s ECH=%s 原始字节=%s Host=%s',
                 ip,
                 '是' if acc else '否',
                 len(resp.body) if not streaming else '流式',
@@ -1121,7 +1121,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         end_stream=(not streaming and not resp.body),
                     )
                 except h2.exceptions.H2Error as e:
-                    log.debug('发送响应头失败 stream=%s: %s', stream_id, e)
+                    log.debug('[proxy] 发送响应头失败 stream=%s: %s', stream_id, e)
                     return
                 _queue_locked()
             if streaming:
@@ -1183,7 +1183,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                                 # 否则流控窗口不释放，后面的请求会卡死。
                                 streams.pop(ev.stream_id, None)
                                 log.debug(
-                                    '请求体超过上限 %d 字节，已拒绝 stream=%s',
+                                    '[proxy] 请求体超过上限 %d 字节，已拒绝 stream=%s',
                                     MAX_H2_BODY, ev.stream_id,
                                 )
                                 try:
@@ -1217,9 +1217,9 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
         # 浏览器发了畸形帧 / 流状态错乱：记下来并优雅结束，
         # 不让一个协议错误把整条连接上所有未完成流一起打断
         # （否则浏览器会报 net::ERR_CONNECTION_CLOSED）。
-        log.debug('h2 协议错误，连接结束: %s', e)
+        log.debug('[proxy] h2 协议错误，连接结束: %s', e)
     except (OSError, ssl.SSLError) as e:
-        log.debug('h2 连接结束: %s', e)
+        log.debug('[proxy] h2 连接结束: %s', e)
     finally:
         closing.set()
         window_event.set()  # 唤醒还在等窗口的发送线程
@@ -1259,14 +1259,14 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         #   ② 真正的 TLS 错误（协议不匹配、证书问题）→ 应保留 WARNING。
         msg = str(e)
         if any(k in msg for k in ('UNEXPECTED_EOF', 'ConnectionReset', 'ConnectionAborted', 'timed out')):
-            log.debug('TLS 握手未完成（客户端 %s:%s）: %s', peer[0], peer[1], e)
+            log.debug('[proxy] TLS 握手未完成（客户端 %s:%s）: %s', peer[0], peer[1], e)
         else:
             # 真正的 TLS 错误（协议不匹配、证书问题）→ 同样只进文件：
             # 客户端 IP:端口和异常文本对用户无意义，且这类错误通常是对方客户端的问题
-            log.debug('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
+            log.debug('[proxy] TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
         conn.close()
         return
-    log.debug('客户端已连接 %s:%s (ALPN=%s)', peer[0], peer[1], tls.selected_alpn_protocol())
+    log.debug('[proxy] 客户端已连接 %s:%s (ALPN=%s)', peer[0], peer[1], tls.selected_alpn_protocol())
     tls.settimeout(cfg.read_timeout)
 
     # 浏览器协商到 h2 就走多路复用路径；否则退回 h1（兼容老客户端）
@@ -1274,7 +1274,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         try:
             _serve_h2(tls, cfg, provider)
         except Exception as e:  # noqa: BLE001
-            log.debug('h2 连接处理异常：%s', e, exc_info=True)
+            log.debug('[proxy] h2 连接处理异常：%s', e, exc_info=True)
         finally:
             try:
                 tls.close()
@@ -1314,7 +1314,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                     elapsed,
                     size_col,
                 )
-                log.debug('    ↑ IP=%s ECH=%s 原始字节=%d Host=%s', ip, '是' if acc else '否', len(resp.body), host)
+                log.debug('[proxy]     ↑ IP=%s ECH=%s 原始字节=%d Host=%s', ip, '是' if acc else '否', len(resp.body), host)
             except (RuntimeError, OSError, ssl.SSLError) as e:
                 # 列结构与成功行保持一致（耗时、大小两列用 - 占位），见 h2 路径同处说明
                 log.error(
@@ -1328,7 +1328,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
             if not req.keep_alive:
                 break
     except (ConnectionError, ValueError, OSError) as e:
-        log.debug('连接结束 %s:%s: %s', peer[0], peer[1], e)
+        log.debug('[proxy] 连接结束 %s:%s: %s', peer[0], peer[1], e)
     except Exception as e:
         # 兵底：请求线程里任何未预料异常都不应该把 traceback 喷到用户面前，
         # 连一行 error 也不给——浏览器端已经有响应，用户看不到任何影响。
@@ -1358,11 +1358,35 @@ _WARM_HOSTS = (
     'avatars.githubusercontent.com',   # 头像
     'camo.githubusercontent.com',      # 用户上传的图片
     'api.github.com',                  # 页面里的 API 调用
+    # ★ 单次刷新就有 ~28 个请求（首页第 4 多：idcflare 612 > githubassets 292
+    #   > github.com 43 > collector 28），此前一直没预热。首次建会话要付
+    #   ~2s（ECH 882ms + 解析 752ms + 测速排序 1087ms，实测量级），
+    #   这笔成本直接挂在首屏上。
+    'collector.github.com',            # 页面遥测 / 分析上报
+    # ★ 没有加入的两个：
+    #   alive.github.com —— 请求根路径得到 404 + 19 字节，是后台心跳，
+    #     异步执行不阻塞渲染，预热它只会拖慢启动。
 )
 
 # 预热并发上限。不能全放：每个域名内部还会并发探测 5 个候选，
 # 7 × 5 = 35 条 TLS 同时建连容易被对端限流。
 _WARM_CONCURRENCY = 3
+
+# ★ 浏览器启动时默认打开的首页。它的预热**同步等握手完成**后才放行
+#   打开浏览器——否则页面首屏会和预热抢同一批 DoH / TLS 资源，
+#   等干预热白做了（首屏仍然是冷启动）。
+DEFAULT_HOME_HOST = 'linux.do'
+_home_warmed = threading.Event()
+
+
+def wait_home_warmed(timeout: float = 5.0) -> bool:
+    '''等默认首页（linux.do）预热完成，带超时。
+
+    返回 True = 预热好了；False = 超时了。
+    两种都应该继续打开浏览器（超时时首屏会自己建会话），
+    但不能把用户卡死在启动阶段。
+    '''
+    return _home_warmed.wait(timeout)
 
 
 def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
@@ -1377,23 +1401,46 @@ def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
       里用户已经打开的页面享受不到任何好处。DoH 已改成多连接池
       （每端点 4 条），并发是有效的。
     '''
+    log.debug(
+        '[warm] 预热开始：%d 个域名，并发上限 %d', len(_WARM_HOSTS), _WARM_CONCURRENCY,
+    )
     sem = threading.Semaphore(_WARM_CONCURRENCY)
 
     def _one(host: str) -> None:
         with sem:
+            # 计时只覆盖「解析 + 取 ECH + 发起 warm」这一段；
+            # 真正的握手在 transport.warm 的线程里，耗时看那里的
+            # 「已预热 X 的上游连接（Nms）」。
+            t0 = time.time()
             try:
                 # ★ 必须走完整候选流程（GitHub 是三源，其他是 DoH + 测速 + 预检）。
                 #   不能先用单端点查一次再拿它去填缓存：那样后面的真实请求
                 #   会命中这份拿来的缓存，测速排序和预检全被绕过。
                 ips = transport.resolve_ips(host, cfg)
                 if not ips:
-                    log.debug('跳过预热 %s：无可用候选', host)
+                    log.debug(
+                        '[warm] 跳过预热 %s：无可用候选（%.0fms）',
+                        host, (time.time() - t0) * 1000,
+                    )
                     return
                 raw, _src = provider.get(host)
-                transport.warm(host, cfg, raw)
+                # ★ 默认首页同步等握手（wait=True），完成后放行浏览器；
+                #   其他域名保持异步，不阻塞预热队列。
+                is_home = host == DEFAULT_HOME_HOST
+                transport.warm(host, cfg, raw, wait=is_home)
+                log.debug(
+                    '[warm] 预热 %s %s（解析+ECH %.0fms）',
+                    host, '完成' if is_home else '已发起，握手在后台',
+                    (time.time() - t0) * 1000,
+                )
+                if is_home:
+                    _home_warmed.set()
             except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
                 # 预热是尽力而为：失败不报 WARNING，实际请求时会再试一次
-                log.debug('预热 %s 失败（将在实际请求时重试）：%s', host, e)
+                log.debug(
+                    '[warm] 预热 %s 失败（%.0fms，将在实际请求时重试）：%s',
+                    host, (time.time() - t0) * 1000, e,
+                )
 
     for host in _WARM_HOSTS:
         threading.Thread(
@@ -1476,7 +1523,7 @@ def serve(
     # 需要知道具体是哪个文件。路径太长，只打文件名。
     # 控制台只说用户能理解的：接了哪些站点、已就绪。
     # 证书文件名、监听地址这类参数只进文件日志。
-    log.debug('服务器证书：%s', chain_path)
+    log.debug('[serve] 服务器证书：%s', chain_path)
     groups = config.domain_groups(cfg.proxy_domains)
     log.info('接管域名（%d 个域名族）：', len(groups))
     for parent, members in groups:
@@ -1484,12 +1531,14 @@ def serve(
             log.info('  %s 及 %d 个子域', parent, len(members) - 1)
         else:
             log.info('  %s', parent)
-    log.debug('正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
+    log.debug('[serve] 正在监听：%s:%s', cfg.listen_host, cfg.listen_port)
+
+    # ★ 预热必须比 on_ready 早启动：on_ready 里会打开浏览器，
+    #   而浏览器要等 linux.do 预热好（wait_home_warmed）才真正开始加载。
+    threading.Thread(target=_warm, args=(cfg, provider), name='warmup', daemon=True).start()
+
     if on_ready:
         on_ready(f'{cfg.listen_host}:{cfg.listen_port}')
-
-    # 后台预热：把 DoH 解析 + ECH 握手提前做掉，用户打开页面时省掉首屏 1~2 秒
-    threading.Thread(target=_warm, args=(cfg, provider), name='warmup', daemon=True).start()
 
     stopping = threading.Event()
 
@@ -1507,7 +1556,7 @@ def serve(
                 try:
                     on_close()
                 except Exception as e:  # noqa: BLE001
-                    log.debug('关闭时清理失败：%s', e, exc_info=True)
+                    log.debug('[serve] 关闭时清理失败：%s', e, exc_info=True)
 
             # 清理完成后再让主线程退出
             stopping.set()
@@ -1519,7 +1568,7 @@ def serve(
         return False
 
     if not register_ctrl_handler(_on_ctrl):
-        log.debug('未能注册控制台事件，退回 KeyboardInterrupt 兼容路径')
+        log.debug('[proxy] 未能注册控制台事件，退回 KeyboardInterrupt 兼容路径')
 
     try:
         while not stopping.is_set():

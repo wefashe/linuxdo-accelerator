@@ -363,12 +363,12 @@ def _resolve_ips_fresh(
                 except FutureTimeout:
                     counts[name] = 'timeout'
                     log.debug(
-                        '%s 取 %s 候选超时（总预算 %.1fs），跳过',
+                        '[sources] %s 取 %s 候选超时（总预算 %.1fs），跳过',
                         name, host, cfg.github_meta_timeout + 0.3,
                     )
                 except Exception as e:  # noqa: BLE001  任一来源失败不影响其他两方
                     counts[name] = type(e).__name__
-                    log.debug('%s 取 %s 候选失败: %s: %s', name, host, type(e).__name__, e)
+                    log.debug('[sources] %s 取 %s 候选失败: %s: %s', name, host, type(e).__name__, e)
         finally:
             for _, fut in sources:
                 fut.cancel()
@@ -394,7 +394,7 @@ def _resolve_ips_fresh(
         try:
             _add(doh.addresses(host, cfg.endpoints_for(host)))
         except (RuntimeError, OSError, ValueError) as e:
-            log.debug('DoH A 记录解析 %s 失败: %s', host, e)
+            log.debug('[doh] A 记录解析 %s 失败: %s', host, e)
 
     # ② 不再单独查 HTTPS RR 的 ipv4hint。
     #    EchProvider 为了拿 ECH 配置已经查过同一条 RR（结果缓存 1 小时），
@@ -408,7 +408,7 @@ def _resolve_ips_fresh(
             infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
             _add([str(i[4][0]) for i in infos])
         except OSError as e:
-            log.debug('系统 DNS 解析 %s 失败: %s', host, e)
+            log.debug('[dns] 系统 DNS 解析 %s 失败: %s', host, e)
 
     t_end = time.time()
     # [perf] 各阶段耗时：定位冷启动到底慢在哪一段
@@ -438,7 +438,7 @@ def _resolve_ips_fresh(
         )
     if len(ips) > cfg.max_candidates:
         log.debug(
-            '%s 排序后保留最快 %d 个（原 %d 个）',
+            '[rank] %s 排序后保留最快 %d 个（原 %d 个）',
             host, cfg.max_candidates, len(ips),
         )
         ips = ips[: cfg.max_candidates]
@@ -627,8 +627,9 @@ def _is_fastly_only(host: str) -> bool:
 def _sample_cidr(cidr: str, limit: int) -> list[str]:
     '''从一个网段里取样候选 IP。
 
-    大段（前缀 <= 24，如 /20 的 4096 个）只取低位 .3~.8：
-      实测 140.82.112.0/20 里高位地址 0% 可用，随机采样纯属浪费。
+    大段（前缀 <= 24，如 /20 的 4096 个）**跳 /24 取样**：
+      每个 /24 取 .2 那一个（步长 256），/20 的 16 个 /24 全覆盖。
+      ★ 旧实现是「只取第一个 /24 的 .3~.8」，已废弃（见下方注释）。
     小段（/28 及更小）取前 limit 个：
       实测可用率虽只有 12~18%，但命中的是 45~70ms 的 Azure 节点，值得多试几个。
     '''
@@ -796,7 +797,7 @@ def _github_meta_ips(cfg: Config) -> list[str]:
     now = time.time()
     if _github_meta_cache and now - _github_meta_cache[0] < cfg.github_meta_ttl:
         log.debug(
-            'meta: 命中缓存（%.0fs 前抓取，%d 个候选，TTL %.0fs）',
+            '[meta] 命中缓存（%.0fs 前抓取，%d 个候选，TTL %.0fs）',
             now - _github_meta_cache[0], len(_github_meta_cache[1]),
             cfg.github_meta_ttl,
         )
@@ -804,12 +805,12 @@ def _github_meta_ips(cfg: Config) -> list[str]:
     # 最近刚失败过：直接返回空，不再重试（交给内置段表顶上）
     if _github_meta_failed_at and now - _github_meta_failed_at < 600:
         log.debug(
-            'meta: %.0fs 前刚失败过，600s 内不再重试（交给 DoH/内置段表顶上）',
+            '[meta] %.0fs 前刚失败过，600s 内不再重试（交给 DoH/内置段表顶上）',
             now - _github_meta_failed_at,
         )
         return []
     if not cfg.github_meta_enabled:
-        log.debug('meta: 配置已禁用（github_meta_enabled=False）')
+        log.debug('[meta] 配置已禁用（github_meta_enabled=False）')
         return []
 
     # ★ 全局 deadline：后面每一步只能用它剩下的时间。
@@ -823,7 +824,7 @@ def _github_meta_ips(cfg: Config) -> list[str]:
             total_timeout=max(0.3, deadline - time.time()),
         )
     except (RuntimeError, OSError, ValueError) as e:
-        log.debug('meta: 解析 api.github.com 失败（%s）', type(e).__name__)
+        log.debug('[meta] 解析 api.github.com 失败（%s）', type(e).__name__)
         _github_meta_failed_at = now
         return []
     if not addrs:
@@ -834,20 +835,20 @@ def _github_meta_ips(cfg: Config) -> list[str]:
     for ip in addrs:
         remaining = deadline - time.time()
         if remaining < 0.3:
-            log.debug('meta: 预算用完（剩 %.2fs），不再尝试其他 IP', max(0.0, remaining))
+            log.debug('[meta] 预算用完（剩 %.2fs），不再尝试其他 IP', max(0.0, remaining))
             break
         try:
             body = _https_get_json(ip, 'api.github.com', '/meta', remaining)
             break
         except (OSError, ValueError, ssl.SSLError) as e:
-            log.debug('meta: 经 %s 获取失败（%s）', ip, type(e).__name__)
+            log.debug('[meta] 经 %s 获取失败（%s）', ip, type(e).__name__)
 
     if not isinstance(body, dict):
         _github_meta_failed_at = now
         return []
     if 'message' in body:
         # 403 限流时返回 {"message": "API rate limit exceeded..."}
-        log.debug('meta: 未返回段列表（%s）', str(body.get('message'))[:60])
+        log.debug('[meta] 未返回段列表（%s）', str(body.get('message'))[:60])
         _github_meta_failed_at = now
         return []
 
@@ -876,7 +877,7 @@ def _github_meta_ips(cfg: Config) -> list[str]:
 
     _github_meta_cache = (now, uniq)
     log.debug(
-        'meta: 采出 %d 个候选（web/api/git 共 %d 段，采样 %d 条去重后 %d 条，上限 %d）',
+        '[meta] 采出 %d 个候选（web/api/git 共 %d 段，采样 %d 条去重后 %d 条，上限 %d）',
         len(uniq), n_ranges, raw_n, uniq_n, cfg.github_meta_max,
     )
     return uniq
@@ -919,7 +920,7 @@ def open_tls(
         # 没拿到 ECH 配置时仍然继续握手（明文 SNI）。
         # 对 GitHub 这类「只被 DNS 污染、SNI 没被封」的站点，这样就能通；
         # 对 linux.do 会被 RST——那就报错，由上层提示用户。
-        log.debug('无 ECH 配置，使用普通 TLS（外层 SNI 将是明文 %s）', host)
+        log.debug('[ech] 无 ECH 配置，使用普通 TLS（外层 SNI 将是明文 %s）', host)
 
     last: Exception | None = None
     # 第一轮用缓存的 IP，全部失败后清缓存重新解析再试一次：
@@ -957,7 +958,7 @@ def open_tls(
                 # 继续用 10 秒的握手超时会把这类请求误杀。
                 tls.settimeout(cfg.read_timeout)
                 log.debug(
-                    '握手成功 %s:%d 外层SNI=%s ALPN=%s',
+                    '[tls] 握手成功 %s:%d 外层SNI=%s ALPN=%s',
                     ip, port, host, tls.selected_alpn_protocol(),
                 )
                 # [perf] 建成一条新连接的三段耗时（解析命中缓存时会很小）
@@ -971,7 +972,7 @@ def open_tls(
                 )
                 return tls, ip, ctx
             except (ssl.SSLError, OSError) as e:
-                log.debug('地址 %s 握手失败: %s: %s', ip, type(e).__name__, e)
+                log.debug('[tls] 地址 %s 握手失败: %s: %s', ip, type(e).__name__, e)
                 last = e
                 # ★ 握手失败时 socket 不会自动关闭。
                 # 不显式关就会每失败一次漏一个句柄，长时间跑会耗尽。
@@ -983,7 +984,7 @@ def open_tls(
                 continue
         if attempt == 0:
             _ip_cache.pop(host, None)
-            log.debug('%s 的缓存 IP 均失败，清缓存后重新解析', host)
+            log.debug('[cache] %s 的缓存 IP 均失败，清缓存后重新解析', host)
 
     raise RuntimeError(f'{host} 所有地址均握手失败: {type(last).__name__}: {last}')
 
@@ -1628,7 +1629,7 @@ class _H2Session:
             # 兵底：后台线程的未捕获异常会被 threading.excepthook 打到
             # 用户控制台，而这里已经没法把连接恢复。记下来后照常关闭。
             reason = f'未预期错误: {type(e).__name__}: {e}'
-            log.debug('h2 读线程异常：%s', e, exc_info=True)
+            log.debug('[h2] 读线程异常：%s', e, exc_info=True)
         finally:
             # ★ 必须放在 finally：如果 _dispatch 抛了上面两个 except 之外的
             #   异常，这里不执行的话读线程会直接死，而流式消费者的
@@ -2666,7 +2667,7 @@ class _H2Pool:
                         min(len(ips), probe_limit),
                         (time.time() - t_round) * 1000, ip,
                     )
-                    log.debug('新建 h2 会话 %s (%s)', host, ip)
+                    log.debug('[new] 新建 h2 会话 %s (%s)', host, ip)
                     # ★ 快速启动之后，后台把没选的候选也测一遍吞吐：
                     #   找到显著更快的就更新 _good_ip，当前会话空闲回收后生效。
                     rest_ips = [x for x in ips if x != ip]
@@ -2884,7 +2885,9 @@ def _pool_drop_host(host: str) -> None:
         pool.drop_host(host)
 
 
-def warm(host: str, cfg: Config, ech_bytes: bytes | None) -> None:
+def warm(
+    host: str, cfg: Config, ech_bytes: bytes | None, wait: bool = False,
+) -> None:
     '''后台预热一条 h2 会话。
 
     首次请求的 2 秒里主要花在 DoH 解析 + TCP + ECH 握手。这些不必让
@@ -2893,13 +2896,28 @@ def warm(host: str, cfg: Config, ech_bytes: bytes | None) -> None:
     '''
 
     def _run() -> None:
+        # ★ 计时放在这里才有意义：proxy._warm 只等「解析 + ECH」，
+        #   真正的「建连 + 握手 + 预检」全在这个线程里。
+        t0 = time.time()
         try:
             _get_pool(cfg).get(host, ech_bytes)
-            log.debug('已预热 %s 的上游连接', host)
+            log.debug(
+                '[warm] 已预热 %s 的上游连接（握手 %.0fms）',
+                host, (time.time() - t0) * 1000,
+            )
         except Exception as e:  # 预热失败不能影响主流程
-            log.debug('预热 %s 失败，将在实际请求时重试：%s', host, e)
+            log.debug(
+                '[warm] 预热 %s 失败（%.0fms，将在实际请求时重试）：%s',
+                host, (time.time() - t0) * 1000, e,
+            )
 
-    threading.Thread(target=_run, name=f'warm-{host}', daemon=True).start()
+    t = threading.Thread(target=_run, name=f'warm-{host}', daemon=True)
+    t.start()
+    # ★ wait=True：等握手掌完再返回。给「默认首页」用——浏览器必须在
+    #   它的会话已经建好之后才打开，否则首屏还是冷启动。
+    #   其他域名保持异步，不阻住预热队列。
+    if wait:
+        t.join()
 
 
 def _request_oneshot(
@@ -3009,7 +3027,7 @@ def request(
                     _note_biz_fail(url_host, sess.ip)
                     noted_fail = True
             log.debug(
-                '%s 第 %d/3 次尝试失败（%s: %s），已丢弃会话 ip=%s',
+                '[proxy] %s 第 %d/3 次尝试失败（%s: %s），已丢弃会话 ip=%s',
                 url_host, attempt, type(e).__name__, str(e)[:80], bad_ip,
             )
             continue

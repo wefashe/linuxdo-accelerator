@@ -82,7 +82,7 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
     # ShellExecuteW 只接受一条命令行字符串（不是参数数组），
     # 所以这里自己拼，并对含空格的项加引号。
     arg_line = ' '.join(_quote(p) for p in params)
-    log.debug('申请管理员权限重启: %s %s', exe, arg_line)
+    log.debug('[elevate] 申请管理员权限重启: %s %s', exe, arg_line)
     try:
         # 参数依次：父窗口(None)、动作(runas = 触发 UAC 提权)、
         #          可执行文件、命令行参数、工作目录(None = 继承)、
@@ -92,9 +92,9 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
         # 小数值都是错误码，比如 5 = 拒绝访问，1223 = 用户点了“取消”）
         if rc <= 32:
             # Win32 错误码只进文件；用户侧提示由调用方给（“已取消”/“需要管理员权限”）
-            log.debug('提权未发起，ShellExecuteW 返回 %s（5=拒绝访问，1223=用户取消）', rc)
+            log.debug('[elevate] 提权未发起，ShellExecuteW 返回 %s（5=拒绝访问，1223=用户取消）', rc)
             return False
         return True
     except (AttributeError, OSError) as e:
-        log.debug('提权失败: %s', e)
+        log.debug('[elevate] 提权失败: %s', e)
         return False

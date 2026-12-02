@@ -63,6 +63,9 @@ TYPE_A = 1      # A 记录：IPv4 地址
 TYPE_AAAA = 28  # AAAA 记录：IPv6 地址
 TYPE_HTTPS = 65 # HTTPS 记录：附带连接参数（ALPN、IP 提示、ECH 等）
 
+# 日志里把 qtype 显示成 A / AAAA / HTTPS，比裸数字好认。
+_QTYPE_NAME = {TYPE_A: 'A', TYPE_AAAA: 'AAAA', TYPE_HTTPS: 'HTTPS'}
+
 # ── HTTPS 记录内部的"参数键"编号（RFC 9460 §14.3.2）────────────────
 # HTTPS 记录的值是一串「键 = 值」的组合，键用数字表示：
 SVC_ALPN = 1      # 支持的协议（h2 / http1.1）
@@ -431,16 +434,31 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
             # ★ 超时说明端点本身不可用（限流/掉线），重试只会再等一个
             #   TIMEOUT，把用户等待翻倍。直接失败，交给上层回退。
             _drop_conn(endpoint, conn)
+            log.debug(
+                '[doh] %s 查询 %s(%s) 超时，不再重试该端点',
+                endpoint, name, _QTYPE_NAME.get(qtype, qtype),
+            )
             raise
         except (http.client.HTTPException, OSError) as e:
             # 连接类错误（空闲连接被服务端关掉等）：丢弃后重试一次
             last = e
             _drop_conn(endpoint, conn)
+            # ★ 这条日志很重要：重试后若成功，上层完全看不到
+            #   “首次连接其实失败过”，排查「时快时慢」时就是靠它。
+            log.debug(
+                '[doh] %s 查询 %s(%s) 连接错误（%s），丢弃连接重试',
+                endpoint, name, _QTYPE_NAME.get(qtype, qtype), type(e).__name__,
+            )
             continue
         # 成功：连接健康，归还池里供后续查询复用
         _put_conn(endpoint, conn)
         return data
     if last is not None:
+        log.debug(
+            '[doh] %s 查询 %s(%s) 两次均失败: %s: %s',
+            endpoint, name, _QTYPE_NAME.get(qtype, qtype),
+            type(last).__name__, last,
+        )
         raise last
     raise RuntimeError('DoH 查询失败')
 
@@ -460,7 +478,7 @@ def https_record(name: str, endpoints: list[str]) -> HttpsRecord | None:
     try:
         buf = query(endpoints[0], name, TYPE_HTTPS)
     except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
-        log.debug('HTTPS 记录 %s 查询失败: %s', name, type(e).__name__)
+        log.debug('[doh] HTTPS 记录 %s 查询失败: %s', name, type(e).__name__)
         return None
     for rtype, rdata in parse_records(buf):
         if rtype == TYPE_HTTPS:
@@ -527,6 +545,12 @@ def addresses(
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
                 # 单个端点坏掉不该拖垮整体：记下来继续等其他端点
                 errors.append(f'{ep}: {type(e).__name__}: {e}')
+                # ★ 单独记一条：上层只在「全部端点都失败」时报错，
+                #   部分失败完全静默。排查「为什么某端点没贡献候选」靠它。
+                log.debug(
+                    '[doh] 端点 %s 查询 %s(%s) 失败（%s），继续等其他端点',
+                    ep, name, _QTYPE_NAME.get(qtype, qtype), type(e).__name__,
+                )
                 continue
             for ip in ips:
                 if ip not in seen:
@@ -535,7 +559,7 @@ def addresses(
                 break
     except FutureTimeout:
         # 总超时到了：已收集到的够用就够用，剩下的不等了
-        log.debug('DoH 多端点查询超时（已有 %d 个候选）', len(seen))
+        log.debug('[doh] 多端点查询超时（已有 %d 个候选）', len(seen))
     finally:
         for f in futures:
             f.cancel()

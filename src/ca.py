@@ -114,16 +114,21 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
             # 文件在但内容坏了：继续用会让后续签名和系统信任库对不上，
             # 只能重新生成一套（用户需要重新安装 CA）。
             # 技术细节（异常类型与原因）只进文件：用户既看不懂也做不了什么
-            log.debug('原有根证书不可用（%s），将重新生成一套', e)
+            log.debug('[cert] 原有根证书不可用（%s），将重新生成一套', e)
             # 旧 CA 换了之后，它签发的服务器证书也失效，删掉域名指纹强制重签
             try:
                 (cert_dir / SERVER_STAMP).unlink()
-            except OSError:
-                pass
+            except OSError as e:
+                # ★ 删不掉指纹 → 下一步会误以为“服务器证书仍然有效”而不重签，
+                #   结果新 CA 配旧证书，浏览器报「证书无效」。不记日志根本查不出。
+                log.debug(
+                    '[cert] 删除域名指纹 %s 失败（%s），服务器证书可能不会重签',
+                    SERVER_STAMP, e,
+                )
 
     # 首次运行（或文件被删）才会走到这里，值得提示一句：
     # 新生成了 CA，意味着要重新往系统信任库装一次。
-    log.debug('已生成新的根证书（%s）', CA_CERT)
+    log.debug('[cert] 已生成新的根证书（%s）', CA_CERT)
 
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name(
@@ -201,7 +206,9 @@ def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None
         try:
             san.append(x509.IPAddress(ipaddress.ip_address(listen_ip)))
         except ValueError:
-            pass
+            # 不是合法 IP（比如配了域名）：跳过 IP SAN。
+            # ★ 后果是「用 IP 直接访问时证书不匹配」，必须留个记录。
+            log.debug('[cert] 监听地址 %s 不是合法 IP，证书里不添加 IP SAN', listen_ip)
     cert = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, primary)]))
@@ -287,15 +294,15 @@ def install_ca(cert_dir: Path) -> bool:
     '''
     cert_path, _ = ensure_ca(cert_dir)
     if is_ca_trusted(cert_dir):
-        log.debug('根证书已就绪（已在系统「受信任的根证书」中）')
+        log.debug('[cert] 根证书已就绪（已在系统「受信任的根证书」中）')
         return True
     rc, out = _run_certutil(['-addstore', '-f', 'Root', str(cert_path)])
     if rc != 0:
         # rc 与 certutil 原文只进文件；对用户只说“没能完成设置”
         # （具体提示由调用方给，见 toggle.start / cli.cmd_ca）
-        log.debug('安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        log.debug('[cert] 安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
         return False
-    log.debug('根证书已写入系统信任库')
+    log.debug('[cert] 根证书已写入系统信任库')
     return True
 
 
@@ -304,11 +311,11 @@ def uninstall_ca(cert_dir: Path) -> bool:
     # 只需要指纹（certutil 按指纹删除），路径用不上，用 _ 前缀表明是故意忽略
     _cert_path, thumb = _ca_thumbprint(cert_dir)
     if not is_ca_trusted(cert_dir):
-        log.debug('根 CA 不在信任库中，无需删除')
+        log.debug('[cert] 根 CA 不在信任库中，无需删除')
         return True
     rc, out = _run_certutil(['-delstore', 'Root', thumb])
     if rc != 0:
-        log.debug('删除根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        log.debug('[cert] 删除根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
         return False
-    log.debug('根 CA 已从系统信任库删除')
+    log.debug('[cert] 根 CA 已从系统信任库删除')
     return True

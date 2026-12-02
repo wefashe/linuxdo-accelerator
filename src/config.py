@@ -139,9 +139,9 @@ def cleanup_stale_mei(max_age_hours: float = 24.0) -> None:
     '''清理自己遗留的 PyInstaller onefile 解压目录。
 
     【背景】
-    onefile 每次运行都把 exe 解压到 %TEMP%\\_MEIxxxxxx\\（约 35 MB），
+    onefile 每次运行都把 exe 解压到 %TEMP%\\_MEIxxxxxx\\（约 40 MB，随依赖版本浮动），
     正常退出会自动删除；被任务管理器强杀 / 崩溃 / 断电时清理钩子跑不完，
-    目录就留下了。实测 7 个残留就占 250 MB。
+    目录就留下了。实测 7 个残留就占 250 MB 以上。
 
     【怎么保证不误删】六条全满足才动手，宁可漏删不误删：
       ① 只在打包运行（sys.frozen）时执行——源码运行没这种目录
@@ -187,7 +187,7 @@ def cleanup_stale_mei(max_age_hours: float = 24.0) -> None:
             freed += size
         except OSError as e:
             # 被占用（可能另一个实例还在跑）→ 跳过，下次再试
-            log.debug('清理遗留目录 %s 失败（可能被占用）：%s', d.name, e)
+            log.debug('[config] 清理遗留目录 %s 失败（可能被占用）：%s', d.name, e)
 
     if removed:
         # INFO：释放了磁盘空间，是用户该知道的事
@@ -375,7 +375,7 @@ class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
                 except OSError:
                     return
             log.debug(
-                '日志轮转失败（%s: %s），%d 秒内不再尝试，继续写入原文件',
+                '[config] 日志轮转失败（%s: %s），%d 秒内不再尝试，继续写入原文件',
                 type(e).__name__, e, self.SKIP_ROLLOVER_SECONDS,
             )
 
@@ -434,7 +434,7 @@ def configure_logging(
     '''
 
     log.debug(
-        'configure_logging: 开始配置日志（控制台输出=%s 详细格式=%s 调试模式=%s）',
+        '[config] 开始配置日志（控制台输出=%s 详细格式=%s 调试模式=%s）',
         console_stream is not None, detailed_console, verbose,
     )
 
@@ -523,16 +523,16 @@ def configure_logging(
         fh.setLevel(logging.DEBUG)
         root.addHandler(fh)
         log.debug(
-            'configure_logging: 文件日志已就绪（路径=%s 级别=DEBUG 单文件2MB 保留3份）',
+            '[config] 文件日志已就绪（路径=%s 级别=DEBUG 单文件2MB 保留3份）',
             _log_path,
         )
         # ★ 控制台 handler 的级别只能到这里才能记:之前打的话，
         #   文件 handler 还没装，而控制台 handler 自己是 INFO，DEBUG 会被过滤，
         #   结果这条日志两头都落不下。
-        log.debug('configure_logging: 控制台日志 %s', console_desc)
+        log.debug('[config] 控制台日志 %s', console_desc)
     except OSError as e:
         # 日志写不了（目录只读、磁盘满）不应该让整个程序起不来
-        log.debug('configure_logging: 无法创建日志文件（%s: %s），本次只有控制台输出',
+        log.debug('[config] 无法创建日志文件（%s: %s），本次只有控制台输出',
                   type(e).__name__, e)
 
     # ⑤ 一个 handler 都没有时，加个"黑洞"handler 避免 logging 报警告
@@ -557,7 +557,7 @@ def milestone(step: int, total: int, stage: str, **kv) -> None:
     失败步骤同样记录（ok=False 加原因），所以能直接看出卡在哪一步。
     '''
     detail = ' '.join(f'{k}={v}' for k, v in kv.items())
-    log.debug('启动里程碑 %d/%d %s: %s', step, total, stage, detail)
+    log.debug('[milestone] %d/%d %s: %s', step, total, stage, detail)
 
 
 # ★ 不再有配置文件：所有参数内置在 Config 的默认值里。
@@ -772,8 +772,11 @@ class Config:
     # meta 整个拉取流程的超时（秒）：含 DoH 解析 api.github.com + HTTP 请求 /meta。
     # ★ 为什么单独设而不复用 connect_timeout：meta 只是三方之一，
     #   内置段表已覆盖主要 Azure 段，它超时了不影响可用性。
-    #   实测正常情况 0.4 秒就返回，2 秒已经足够宽松；
-    #   而 connect_timeout（3 秒）× 2 个 IP + DoH 解析会把首次解析拖到 10 秒以上。
+    # ★ 本值现在只是「**主流程愿意等它多久**」，不是抓取预算：
+    #   实测 GET /meta 要 3.6s（body 里 91 个 web 段 + 26 个 api 段 +
+    #   111 个 git 段），1.5s 必然超时。真正的抓取预算在 transport 的
+    #   _META_FETCH_BUDGET（6s），主流程 1.8s 后跳过、线程在后台跑完
+    #   并写进缓存（TTL 24h），下一次解析直接命中。
     github_meta_timeout: float = 1.5
     # ★ 从 16 提到 32：GitHub 域名实测有 31 个候选（三方合并后），
     #   而「唯一能完成 TLS 的 IP」按 TCP 延迟排在第 28 位——
@@ -937,16 +940,16 @@ class EchProvider:
         if not isinstance(item, dict):
             return None
         if time.time() > item.get('expires', 0):
-            log.debug('ECH 缓存 %s 已过期', host)
+            log.debug('[ech] 缓存 %s 已过期', host)
             return None
         if item.get('negative'):
-            log.debug('ECH 否定缓存命中 %s（确认无 ECH）', host)
+            log.debug('[ech] 否定缓存命中 %s（确认无 ECH）', host)
             return b''
         # 缓存里直接就是 bytes（不再经过 base64：那层只是为了沿用旧磁盘
         # 格式，留着等于每个请求命中时都白解码一次）。
         raw = item.get('ech')
         if isinstance(raw, bytes):
-            log.debug('ECH 缓存命中 %s', host)
+            log.debug('[ech] 缓存命中 %s', host)
             return raw
         # 缓存内容坏了 → 当作没有，重新去查
         return None
@@ -1023,12 +1026,12 @@ class EchProvider:
         # 没有这两种中的任何一种情况是"不可能"的，所以 detail 一定被赋值。
         queried_ok = False
         try:
-            log.debug('DoH 查询 %s 的 HTTPS RR', host)
+            log.debug('[ech] 查询 %s 的 HTTPS RR', host)
             rec = doh.https_record(host, self.cfg.endpoints_for(host))
             queried_ok = True
             if rec and rec.ech:
                 self._store(host, rec.ech)
-                log.debug('取得 %s 的 ECH 配置（%dB）', host, len(rec.ech))
+                log.debug('[ech] 取得 %s 的 ECH 配置（%dB）', host, len(rec.ech))
                 return rec.ech, host
             # ★ 查询成功但确实没有 ECH → 缓存这个否定结果。
             # 不缓存的话，GitHub 每个请求都要重查 DoH（~600ms/次）。
@@ -1038,12 +1041,12 @@ class EchProvider:
             # 只取最后一行的原因，并把换行压成空格 ——
             # 否则一条异常会在日志里散成好几行，破坏“一行一条”的结构。
             detail = str(e).splitlines()[-1] if str(e) else type(e).__name__
-            log.debug('DoH 查询 %s 失败: %s', host, ' '.join(str(e).split())[:200])
+            log.debug('[ech] 查询 %s 的 HTTPS RR 失败: %s', host, ' '.join(str(e).split())[:200])
 
         # ── 第 ③ 级：问备用域名（共用 CF 公钥）────────────────
         fb = self.cfg.ech_fallback_domain
         if not queried_ok and fb and fb != host:
-            log.debug('尝试共享密钥回退: %s', fb)
+            log.debug('[ech] 尝试共享密钥回退: %s', fb)
             try:
                 # fb 是回退域名（jsdelivr.com），但端点要按**原 host** 选：
                 # GitHub 能用国内 DoH，linux.do 只能问权威端点。
@@ -1055,7 +1058,7 @@ class EchProvider:
                     return rec.ech, f'{fb}(共享密钥回退)'
             except (RuntimeError, OSError, ValueError) as e:
                 detail += f'; 回退也失败: {type(e).__name__}'
-                log.debug('回退域名 %s 也失败: %s', fb, e)
+                log.debug('[ech] 回退域名 %s 也失败: %s', fb, e)
 
         # ── 第 ④ 级：过期缓存兜底 ──────────────────────────────
         # 前面全失败了。手头如果有旧配置，宁可用旧的也别让程序彻底没法工作。

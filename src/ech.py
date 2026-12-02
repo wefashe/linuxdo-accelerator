@@ -222,7 +222,7 @@ def parse_list(raw: bytes) -> list[EchConfig]:
                 # 单条损坏 → 跳过，不影响其它。
                 # 但要留一条痕迹：完全静默的话，线上出现反常数据时
                 # 日志里看不出“跳过过一条”，排查会变成猜。
-                log.debug('跳过损坏的 ECHConfig（version=0x%04x %dB）：%s: %s',
+                log.debug('[ech] 跳过损坏的 ECHConfig（version=0x%04x %dB）：%s: %s',
                           version, ln, type(e).__name__, e)
                 continue
     return out
