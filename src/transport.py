@@ -2580,8 +2580,8 @@ class _H2Pool:
                 ips = []
             # ★ 第 2 轮改测「第 1 轮没试过的」候选，而不是重复前 probe_top_n 个：
             #   内置段表是确定性采样，两轮解析结果完全相同。以前两轮都只取
-            #   前 probe_top_n（=5）个，可用 IP 排第 6 位以后就永远找不到
-            #   ——github.com 的 143.55.70.2（唯一可用）就是这样被漏掉的。
+            #   前 probe_top_n 个（当时是 5），可用 IP 排到后面就永远找不到
+            #   ——github.com 的 143.55.70.2（当时唯一可用）就是这样被漏掉的。
             #   现在第 1 轮快速路径不变，第 2 轮把剩余候选一次性覆盖完。
             probe_limit = self.cfg.probe_top_n
             if round_no == 1 and ips:
