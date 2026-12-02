@@ -629,10 +629,16 @@ def _sample_cidr(cidr: str, limit: int) -> list[str]:
         return []
     if net.prefixlen <= 24:
         base = int(net.network_address)
+        # ★ 跳 /24 取样：以前 range(3, 3+limit) 只在**第一个** /24 里找，
+        #   实测 143.55.64.0/20 里可用的地址在 143.55.70.x（TLS OK,
+        #   CN=*.github.com, 延迟 335ms），隔着 1500 多个地址，
+        #   采样窗口永远够不到——这正是 github.com 整站打不开的直接原因。
+        #   现在每 256 个地址（一个 /24）取一个，/20 的 16 个 /24 全覆盖。
+        stride = 256
         return [
-            str(ipaddress.IPv4Address(base + n))
-            for n in range(3, 3 + limit)
-            if ipaddress.IPv4Address(base + n) in net
+            str(ipaddress.IPv4Address(base + 2 + i * stride))
+            for i in range(limit)
+            if ipaddress.IPv4Address(base + 2 + i * stride) in net
         ]
     return [str(ip) for ip in list(net)[:limit]]
 
@@ -648,23 +654,33 @@ _COPILOT_HOSTS = frozenset({
 })
 
 
-def _github_seed_ips(host: str, limit: int = 12) -> list[str]:
+def _github_seed_ips(host: str, limit: int = 24) -> list[str]:
     '''用内置段表采候选 IP。不依赖网络，永远可用。
 
     ★ 按域名选段：GitHub 自有段（140.82.x）给所有 GitHub 域名；
       Copilot 的 Azure 段只给 _COPILOT_HOSTS 里的域名。
       原因见 _COPILOT_HOSTS 的注释——那批 IP 对普通 GitHub 域名不服务，
       而 _probe 的 3xx 判据拦不住它们。
+
+    ★ 每个段均分采样，而不是“第一段采满就 break”：
+      以前每段只采 2 个、前段吃满就停，结果 143.55 段只贡献了
+      143.55.64.3/.4 两个死地址，段内真正可用的 143.55.70.x 从未进入候选池。
     '''
     ranges = _GITHUB_WEB_RANGES
     if host.lower() in _COPILOT_HOSTS:
         ranges = _GITHUB_WEB_RANGES + _GITHUB_COPILOT_RANGES
+    per = max(2, limit // len(ranges))
     out: list[str] = []
     for cidr in ranges:
-        out.extend(_sample_cidr(cidr, 2))
-        if len(out) >= limit:
-            break
-    return out[:limit]
+        got = _sample_cidr(cidr, per)
+        log.debug('[seed] %s %s 采 %d 个: %s', host, cidr, len(got), got)
+        out.extend(got)
+    out = out[:limit]
+    log.debug(
+        '[seed] %s 内置段表共 %d 段 × 每段 %d 个 -> 出 %d 个候选',
+        host, len(ranges), per, len(out),
+    )
+    return out
 
 
 def _dechunk(data: bytes) -> bytes:
@@ -743,6 +759,18 @@ def _https_get_json(ip: str, host: str, path: str, timeout: float) -> dict | Non
         return None
 
 
+# meta API 后台抓取的实际预算（秒）。
+# ★ 与 config.github_meta_timeout 的分工：
+#     github_meta_timeout（1.5s）是「主流程愿意等它多久」——首屏不能为它买单；
+#     这里是「后台线程自己最多跑多久」。
+# ★ 为什么不能用 1.5s：实测 GET /meta 要 3.6s 才返回（body 里 91 个 web
+#     段 + 26 个 api 段 + 111 个 git 段），1.5s 预算必然超时，于是 meta
+#     恒为 0 贡献（日志里一直是 meta=0，只剩 DoH 和内置段表在撑）。
+# ★ 现在主流程 1.8s 后照常跳过（ThreadPoolExecutor 的 cancel() 对已开跑的
+#     任务无效），线程在后台跑完并写进缓存（TTL 24h），下一次解析直接命中。
+_META_FETCH_BUDGET = 6.0
+
+
 def _github_meta_ips(cfg: Config) -> list[str]:
     '''从 GitHub 官方 meta API 拉 IP 段并采样。
 
@@ -758,15 +786,27 @@ def _github_meta_ips(cfg: Config) -> list[str]:
     global _github_meta_cache, _github_meta_failed_at
     now = time.time()
     if _github_meta_cache and now - _github_meta_cache[0] < cfg.github_meta_ttl:
+        log.debug(
+            'meta: 命中缓存（%.0fs 前抓取，%d 个候选，TTL %.0fs）',
+            now - _github_meta_cache[0], len(_github_meta_cache[1]),
+            cfg.github_meta_ttl,
+        )
         return _github_meta_cache[1]
     # 最近刚失败过：直接返回空，不再重试（交给内置段表顶上）
     if _github_meta_failed_at and now - _github_meta_failed_at < 600:
+        log.debug(
+            'meta: %.0fs 前刚失败过，600s 内不再重试（交给 DoH/内置段表顶上）',
+            now - _github_meta_failed_at,
+        )
         return []
     if not cfg.github_meta_enabled:
+        log.debug('meta: 配置已禁用（github_meta_enabled=False）')
         return []
 
-    # ★ 全局 deadline：后面每一步只能用它剩下的时间
-    deadline = now + cfg.github_meta_timeout
+    # ★ 全局 deadline：后面每一步只能用它剩下的时间。
+    #   用 _META_FETCH_BUDGET 而不是 cfg.github_meta_timeout，后者是主流程的
+    #   等待上限（约 1.8s），拿它当抓取预算会让 /meta 永远超时。
+    deadline = now + _META_FETCH_BUDGET
 
     try:
         addrs = doh.addresses(
@@ -806,12 +846,14 @@ def _github_meta_ips(cfg: Config) -> list[str]:
     # ★ 只采 web/api/git 三个字段——它们都是 GitHub 自有段（140.82.x）。
     #   不采 copilot：那是 Azure 段，实测对 github.com 首页返回 400，
     #   混进来会排序到最前面，导致整站打不开。
+    n_ranges = 0
     for key in ('web', 'api', 'git'):
         ranges = body.get(key)
         if not isinstance(ranges, list):
             continue
         for cidr in ranges:
             if isinstance(cidr, str) and ':' not in cidr:
+                n_ranges += 1
                 out.extend(_sample_cidr(cidr, 2))
 
     seen: set[str] = set()
@@ -820,10 +862,14 @@ def _github_meta_ips(cfg: Config) -> list[str]:
         if ip not in seen:
             seen.add(ip)
             uniq.append(ip)
+    raw_n, uniq_n = len(out), len(uniq)
     uniq = uniq[: cfg.github_meta_max]
 
     _github_meta_cache = (now, uniq)
-    log.debug('meta: 采出 %d 个候选', len(uniq))
+    log.debug(
+        'meta: 采出 %d 个候选（web/api/git 共 %d 段，采样 %d 条去重后 %d 条，上限 %d）',
+        len(uniq), n_ranges, raw_n, uniq_n, cfg.github_meta_max,
+    )
     return uniq
 
 
@@ -1902,12 +1948,21 @@ def _pick_params(host: str) -> tuple[float, float]:
 
 
 def _all_connect_failed(fails: dict[str, int]) -> bool:
-    '''候选是否全部卡在「连不上」这一层（TCP / TLS），没有一个能连上。
+    '''候选是否基本都卡在「连不上」这一层（TCP / TLS）。
 
     用来判断 HEAD 兜底还有没有意义：兜底同样要建连，连不上就是连不上，
     再跑一轮只会白等一个 hard_cap（实测 4s）。
+
+    ★ 判据是「≥ 90% 失败在 connect 层」，而不是「100%」：
+      实测全断场景下常是 25 个 connect 失败 + 1 个 probe 超时，
+      那 1 个 probe 超时的最终也没建立起可用会话，为了它跑一轮
+      HEAD 兜底要白等 3 秒（实测 2.97s）。
     '''
-    return bool(fails) and all(k.startswith('connect:') for k in fails)
+    if not fails:
+        return False
+    total = sum(fails.values())
+    connect_fail = sum(v for k, v in fails.items() if k.startswith('connect:'))
+    return connect_fail >= total * 0.9
 
 
 class _H2Pool:
@@ -1933,6 +1988,9 @@ class _H2Pool:
         self._lock = threading.Lock()
         # 每个域名一把“新建连接”的锁，用于单飞
         self._new_locks: dict[str, threading.Lock] = {}
+        # 后台择优：记录正在跑的 host，避免同一域名重复起线程
+        self._bg_lock = threading.Lock()
+        self._bg_hosts: set[str] = set()
 
     def _new_lock(self, host: str) -> threading.Lock:
         '''取某域名的建连锁（没有则创建一个）。'''
@@ -2002,6 +2060,7 @@ class _H2Pool:
         grace: float = 0.0,
         early_stop: float | None = None,
         usable=None,
+        first_usable: bool = False,
     ) -> tuple[list[tuple[float, str, _H2Session]], dict[str, int]]:
         '''并发探测一组候选，返回 ((score, ip, 会话) 列表, 失败原因统计)。
 
@@ -2032,7 +2091,10 @@ class _H2Pool:
         # 失败原因统计：区分「连不上」与「能连但测不出」，排查时一眼看出。
         fails: dict[str, int] = {}
         t_all = time.time()
-        log.debug('[%s] %s 开始并发探测 %d 个候选 %s', tag, host, len(cands), cands)
+        log.debug(
+            '[%s] %s 开始并发探测 %d 个候选（并发上限 %d）%s',
+            tag, host, len(cands), min(len(cands), 32), cands,
+        )
 
         def work(ip: str) -> None:
             sess: _H2Session | None = None
@@ -2055,7 +2117,18 @@ class _H2Pool:
                         return
                     results.append((score, ip, sess))
                     sess = None  # 所有权交给 results
-                    if first_wins or (early_stop is not None and score <= early_stop):
+                    ok_usable = usable is None or usable(score, ip)
+                    if (
+                        first_wins
+                        or (first_usable and ok_usable)
+                        or (early_stop is not None and score <= early_stop)
+                    ):
+                        if first_usable and ok_usable and not first_wins:
+                            log.debug(
+                                '[%s] %s %s 首个可用结果（%.0fms 分数=%.0f），'
+                                '立即收工不等比较',
+                                tag, host, ip, (time.time() - t0) * 1000, score,
+                            )
                         done.set()
                 log.debug(
                     '[%s] %s %s 通过（%.0fms，分数=%.0f）',
@@ -2074,7 +2147,11 @@ class _H2Pool:
                 if sess is not None:
                     sess.close()
 
-        pool = ThreadPoolExecutor(max_workers=min(len(cands), 12))
+        # ★ 32 而不是 12：候选数经 max_candidates=32 封顶，一批就能全发出去。
+        #   以前 12 并发遇 26 个候选要分 2 批，每批吃满 hard_cap（4s）——
+        #   全失败场景下光探测就 8s。实测改 32 后一批就能拿到结果。
+        #   每个 worker 只做一次 connect+握手，开销可忽。
+        pool = ThreadPoolExecutor(max_workers=min(len(cands), 32))
         futs = [pool.submit(work, ip) for ip in cands]
         # 硬上限：建连(tcp_connect_timeout)+预检(probe_timeout) 的最坏叠加再加余量
         hard_cap = self.cfg.probe_timeout + 2.0
@@ -2127,14 +2204,21 @@ class _H2Pool:
         return snapshot, fails_snapshot
 
     def _pick_fastest(
-        self, host: str, ips: list[str], ech_bytes: bytes | None
+        self, host: str, ips: list[str], ech_bytes: bytes | None,
+        limit: int | None = None, first_usable: bool = False,
     ) -> tuple[tuple[float, str, _H2Session] | None, dict[str, int]]:
         '''从候选里挑真实速度最快的一个。
 
         返回 ((kbps, ip, 会话) | None, 失败统计)。失败统计带阶段前缀
         （connect: / probe:），供 _new 判断要不要再跑 HEAD 兜底。
+
+        limit：本次参与探测的候选数（默认 probe_top_n）。
+        第 2 轮兜底时传 len(ips)，把第 1 轮没试过的候选全部覆盖。
+
+        first_usable：拿到第一个「能传数据」的候选就立即返回，不等 grace。
+        首屏优先；更好的留给后台 _spawn_bg_rank 事后补上。
         '''
-        cands = ips[: max(1, self.cfg.probe_top_n)]
+        cands = ips[: (len(ips) if limit is None else max(1, limit))]
         if not cands:
             return None, {}
         # ★ Fastly-only 域名走轻量路径：候选少且固定，吞吐探测不划算。
@@ -2147,10 +2231,11 @@ class _H2Pool:
         # ★ 把「按什么标准排的」写清楚：排查「为什么选了一个慢 IP」时，
         #   先看这一行就能知道当前用的是哪套权重，而不是去猜。
         log.debug(
-            '[pick] %s 分档=%s ref_kb=%.0fKB early_stop=%.0fms 参与候选=%d',
+            '[pick] %s 分档=%s ref_kb=%.0fKB early_stop=%.0fms 探测 %d/%d 个候选%s',
             host,
             '文件型' if ref_kb == _FILE_REF_KB else '页面型',
-            ref_kb, early_stop_ms, len(cands),
+            ref_kb, early_stop_ms, len(cands), len(ips),
+            '（首命中即用，不等比较）' if first_usable else '',
         )
         kbps_of: dict[str, float] = {}
 
@@ -2175,7 +2260,11 @@ class _H2Pool:
 
         found, fails = self._race_candidates(
             host, cands, ech_bytes, measure,
-            tag='pick', first_wins=False, grace=0.4, early_stop=early_stop_ms,
+            tag='pick', first_wins=False,
+            # first_usable：拿到第一个「能传数据」的就立即收工，不等比较；
+            # 更优的交给后台 _spawn_bg_rank 事后补上（首屏优先）。
+            grace=0.0 if first_usable else 0.4,
+            early_stop=early_stop_ms,
             # ★ 只有「量出吞吐」的结果才算可接受，grace 才从那时开始计时。
             #   raw 例外：它的所有候选根路径都是 301（无正文），若也要求
             #   「量出吞吐」就永远等不到，白等到 hard_cap。对已知无正文的
@@ -2184,6 +2273,7 @@ class _H2Pool:
                 None if _is_fastly_only(host)
                 else (lambda sc, ip: kbps_of.get(ip, 0.0) > 0)
             ),
+            first_usable=first_usable,
         )
         if not found:
             log.debug('[pick] %s 无任何候选通过吞吐预检', host)
@@ -2277,7 +2367,8 @@ class _H2Pool:
         return None, fails
 
     def _fallback_pick(
-        self, host: str, ips: list[str], ech_bytes: bytes | None
+        self, host: str, ips: list[str], ech_bytes: bytes | None,
+        limit: int | None = None,
     ) -> tuple[float, str, _H2Session] | None:
         '''吞吐测速全失败时的兜底：并发做 HEAD 存活检查，先成功的先用。
 
@@ -2286,9 +2377,12 @@ class _H2Pool:
           用户看到的就是「页面卡死」。并发后只需等最快那个（~1.5s）。
         ★ 为什么第一个成功就用：兜底场景下「能打开」比「最优」重要。
         '''
-        cands = ips[: max(1, self.cfg.probe_top_n)]
+        cands = ips[: (len(ips) if limit is None else max(1, limit))]
         if not cands:
             return None
+        log.debug(
+            '[fallback] %s HEAD 兜底检查 %d/%d 个候选', host, len(cands), len(ips)
+        )
 
         def measure(h: str, sess: _H2Session) -> float:
             self._probe_head(h, sess)
@@ -2303,6 +2397,77 @@ class _H2Pool:
         for _, _, s in found[1:]:
             s.close()
         return best
+
+    def _spawn_bg_rank(
+        self, host: str, ips: list[str], ech_bytes: bytes | None,
+        current_ip: str, current_kbps: float,
+    ) -> None:
+        '''后台把剩余候选的吞吐也测一遍，找到更好的就更新「学到的 IP」。
+
+        ★ 为什么需要它：首次建会话用 first_usable 快速启动（第一个能传的
+          候选就用），它未必是最快的。这个后台任务在用户已经拿到内容
+          之后继续测，找到显著更快的就写进 _good_ip —— 等当前会话空闲
+          回收（IDLE_TIMEOUT）后，下次新建会话自然就用上更快的那个。
+        ★ 为什么不在当前会话上直接切：h2 连接一旦建立，迁移成本极高
+          （重新握手 + 预检），而且会打断正在传输的流。这里只改
+          「下次用哪条」，不动正在服务的那条。
+        ★ 同一域名只跑一个后台任务（_bg_hosts 去重）：首屏并发建会话时
+          会有很多线程同时走到这里，不去重会起几十个后台线程。
+        '''
+        if not ips:
+            return
+        with self._bg_lock:
+            if host in self._bg_hosts:
+                return
+            self._bg_hosts.add(host)
+        log.debug(
+            '[bg-rank] %s 后台启动：再测 %d 个候选的吞吐（当前用 %s %.0fKB/s）',
+            host, len(ips), current_ip, current_kbps,
+        )
+
+        def work() -> None:
+            try:
+                ref_kb, _early = _pick_params(host)
+                kbps_of: dict[str, float] = {}
+
+                def measure(h: str, sess: _H2Session) -> float:
+                    ttfb_ms, kbps = self._probe(h, sess)
+                    kbps_of[sess.ip] = kbps
+                    eff = kbps if kbps > 0 else _ASSUMED_MIN_KBPS
+                    return ttfb_ms + (ref_kb / eff) * 1000.0
+
+                found, _fails = self._race_candidates(
+                    host, ips, ech_bytes, measure, tag='bg-rank',
+                    first_wins=False, grace=2.0, early_stop=None,
+                    usable=lambda sc, ip: kbps_of.get(ip, 0.0) > 0,
+                )
+                for _sc, _ip, s in found:
+                    s.close()
+                best_ip, best_kbps = '', 0.0
+                for ip, kb in kbps_of.items():
+                    if kb > best_kbps:
+                        best_ip, best_kbps = ip, kb
+                # 必须显著更快才换，否则会在噪声里来回跳
+                if best_ip and best_ip != current_ip and best_kbps > current_kbps * 1.25:
+                    _good_ip[host] = best_ip
+                    log.debug(
+                        '[bg-rank] %s 后台择优：%s(%.0fKB/s) 取代 %s(%.0fKB/s)，'
+                        '当前会话空闲回收后生效',
+                        host, best_ip, best_kbps, current_ip, current_kbps,
+                    )
+                else:
+                    log.debug(
+                        '[bg-rank] %s 后台测完无更优（当前 %s %.0fKB/s，'
+                        '候选最好 %s %.0fKB/s）',
+                        host, current_ip, current_kbps, best_ip or '-', best_kbps,
+                    )
+            except Exception as e:  # noqa: BLE001
+                log.debug('[bg-rank] %s 后台测速异常: %s: %s', host, type(e).__name__, e)
+            finally:
+                with self._bg_lock:
+                    self._bg_hosts.discard(host)
+
+        threading.Thread(target=work, daemon=True, name=f'bg-rank-{host}').start()
 
     def _try_learned(
         self, host: str, learned: str, ech_bytes: bytes | None
@@ -2385,18 +2550,53 @@ class _H2Pool:
             except Exception as e:  # noqa: BLE001
                 last = e
                 ips = []
+            # ★ 第 2 轮改测「第 1 轮没试过的」候选，而不是重复前 probe_top_n 个：
+            #   内置段表是确定性采样，两轮解析结果完全相同。以前两轮都只取
+            #   前 probe_top_n（=5）个，可用 IP 排第 6 位以后就永远找不到
+            #   ——github.com 的 143.55.70.2（唯一可用）就是这样被漏掉的。
+            #   现在第 1 轮快速路径不变，第 2 轮把剩余候选一次性覆盖完。
+            probe_limit = self.cfg.probe_top_n
+            if round_no == 1 and ips:
+                rest = ips[probe_limit:]
+                if rest:
+                    log.debug(
+                        '[pick] %s 第2轮改测剩余 %d 个（跳过第1轮已试的 %d 个）',
+                        host, len(rest), probe_limit,
+                    )
+                    ips = rest
+                    probe_limit = len(rest)
+                else:
+                    log.debug(
+                        '[pick] %s 第2轮：候选只有 %d 个，第1轮已全部试过，'
+                        '本轮重新解析后再试一遍',
+                        host, len(ips),
+                    )
             if not ips:
                 last = last or RuntimeError(f'{host} 无法解析出任何候选 IP')
                 log.debug('[pick] %s 第%d轮：候选为空', host, round_no + 1)
             else:
                 log.debug(
                     '[pick] %s 第%d轮：候选 %d 个（TCP 延迟序前 %d 个参与吞吐测速）',
-                    host, round_no + 1, len(ips), min(len(ips), self.cfg.probe_top_n),
+                    host, round_no + 1, len(ips), min(len(ips), probe_limit),
                 )
                 t_pick = time.time()
-                picked, pick_fails = self._pick_fastest(host, ips, ech_bytes)
+                picked, pick_fails = self._pick_fastest(
+                    host, ips, ech_bytes, limit=probe_limit, first_usable=True,
+                )
                 if picked is None:
-                    if _all_connect_failed(pick_fails):
+                    # ★ 第 1 轮失败但还有没试过的候选：直接进第 2 轮。
+                    #   第 2 轮会重新解析（候选更多），这次 fallback 几乎必然
+                    #   白做——实测全断场景下它白等 1.6s。
+                    if round_no == 0 and len(ips) > self.cfg.probe_top_n:
+                        log.debug(
+                            '[pick] %s 第1轮失败，还有 %d 个候选没试，'
+                            '跳过 HEAD 兜底直接进第2轮',
+                            host, len(ips) - self.cfg.probe_top_n,
+                        )
+                        last = last or RuntimeError(
+                            f'{host} 第1轮 {probe_limit} 个候选均失败'
+                        )
+                    elif _all_connect_failed(pick_fails):
                         # ★ 所有候选都卡在 TCP/TLS 层：HEAD 兜底同样要建连，
                         #   必然也超时，白等一个 hard_cap（实测 4s）。
                         #   网络故障时这一点尤其明显。
@@ -2416,7 +2616,9 @@ class _H2Pool:
                             '[pick] %s 吞吐测速未得出结果，退回 HEAD 存活检查兜底',
                             host,
                         )
-                        picked = self._fallback_pick(host, ips, ech_bytes)
+                        picked = self._fallback_pick(
+                            host, ips, ech_bytes, limit=probe_limit,
+                        )
                 t_pick_ms = (time.time() - t_pick) * 1000
                 if picked is not None:
                     kbps, ip, sess = picked
@@ -2438,17 +2640,22 @@ class _H2Pool:
                         '[pick] %s 选 IP 耗时 %.0fms（含 %d 个候选并发测吞吐），'
                         '本轮总耗时 %.0fms -> %s',
                         host, t_pick_ms,
-                        min(len(ips), self.cfg.probe_top_n),
+                        min(len(ips), probe_limit),
                         (time.time() - t_round) * 1000, ip,
                     )
                     log.debug('新建 h2 会话 %s (%s)', host, ip)
+                    # ★ 快速启动之后，后台把没选的候选也测一遍吞吐：
+                    #   找到显著更快的就更新 _good_ip，当前会话空闲回收后生效。
+                    rest_ips = [x for x in ips if x != ip]
+                    if rest_ips:
+                        self._spawn_bg_rank(host, rest_ips, ech_bytes, ip, kbps)
                     return sess
                 last = last or RuntimeError(
                     f'{host} 候选均未能建立会话（吞吐测速 + HEAD 兜底均失败）'
                 )
                 log.debug(
                     '[pick] %s 第%d轮：%d 个候选全部失败（耗时 %.0fms）',
-                    host, round_no + 1, min(len(ips), self.cfg.probe_top_n), t_pick_ms,
+                    host, round_no + 1, min(len(ips), probe_limit), t_pick_ms,
                 )
             if round_no == 0:
                 # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
