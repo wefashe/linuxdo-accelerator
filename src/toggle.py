@@ -37,7 +37,9 @@ def _cleanup() -> None:
         log.info('已恢复原来的网络设置')
     else:
         # 失败时不能也打“已还原”——那种日志会把排错带入坑里
-        log.error('恢复网络设置失败：%s', msg)
+        # ★ 控制台只说「哪一步失败」；底层路径 / WinError 只进文件
+        log.error('恢复网络设置失败')
+        log.debug('恢复网络设置失败详情：%s', msg)
     instance.cleanup_files()
 
 
@@ -379,7 +381,9 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
         if ok:
             log.info('已恢复网络设置')
         else:
-            log.error('恢复网络设置失败：%s', msg)
+            # ★ 同 _cleanup：控制台不暴露路径 / WinError
+            log.error('恢复网络设置失败')
+            log.debug('恢复网络设置失败详情：%s', msg)
             notice.error('无法恢复网络设置，请以管理员身份运行后重试。')
             return 1
     instance.cleanup_files()
@@ -522,7 +526,7 @@ def toggle(cfg: config.Config) -> int:
 
 
 def show_status(cfg: config.Config) -> int:
-    '''用弹窗展示状态——窗口模式下用户看不到控制台输出。'''
+    '''展示状态：**有控制台就多行打印，无控制台才弹窗**。'''
     running = instance.is_running(cfg)
     dirty = hosts.has_block()
     trusted = ca.is_ca_trusted(config.data_dir() / 'certs')
@@ -535,5 +539,11 @@ def show_status(cfg: config.Config) -> int:
             f'日志文件：{config.log_dir() / "accelerator.log"}',
         ]
     )
-    notice.info(text, 'linux.do 加速器 · 状态')
+    # ★ 有控制台：直接 print 多行。不能用 notice.info——它内部用
+    #   _one_line() 把多行压成一行，命令行上很难读。
+    # ★ 无控制台（双击 / 快捷方式）：弹窗是唯一能看到内容的渠道。
+    if notice.has_console():
+        print(text)
+    else:
+        notice.info(text, 'linux.do 加速器 · 状态')
     return 0

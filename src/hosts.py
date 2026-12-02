@@ -169,13 +169,22 @@ def revert() -> tuple[bool, str]:
     return True, '已从 hosts 移除本工具的记录'
 
 
-def describe() -> str:
-    '''给人看的当前状态（current_block 为空即无残留）。'''
+def describe(verbose: bool = False) -> str:
+    '''给人看的当前状态（current_block 为空即无残留）。
+
+    verbose=False 只报条数，True 才展开每条记录。
+    ★ 为什么默认不展开：本项目接管 49 个域名，全列出来会把 `status`
+      上面那些更有用的字段（监听地址 / 证书状态 / 管理员权限）淹掉。
+      `hosts show` 命令本身就是要看明细，所以那边传 verbose=True。
+    '''
     lines = _read_lines(hosts_path())
     block = current_block(lines)
     if not block:
         return f'{hosts_path()}: 无本工具记录'
-    return f'{hosts_path()}: 当前写入 {len(block)} 条\n  ' + '\n  '.join(block)
+    head = f'{hosts_path()}: 当前写入 {len(block)} 条'
+    if not verbose:
+        return head + '（-v 查看明细）'
+    return head + '\n  ' + '\n  '.join(block)
 
 
 def hint_elevate() -> str:

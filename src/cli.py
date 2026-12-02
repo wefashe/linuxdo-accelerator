@@ -121,7 +121,7 @@ def cmd_ca(a: argparse.Namespace) -> int:
     fp = ca.ca_fingerprint(cert_dir)
     print(f'根 CA 证书: {cert_path}')
     print(f'SHA-256 指纹: {fp}')
-    print(f'已安装到系统信任库: {ca.is_ca_trusted(cert_dir)}')
+    print(f'已安装到系统信任库: {"是" if ca.is_ca_trusted(cert_dir) else "否"}')
     if a.install:
         if ca.install_ca(cert_dir):
             print('已安装，重启浏览器后生效。')
@@ -144,7 +144,8 @@ def cmd_hosts(a: argparse.Namespace) -> int:
         ok, msg = hosts.revert()
         print(msg if ok else f'{msg}\n{hosts.hint_elevate()}')
         return 0 if ok else 1
-    print(hosts.describe())
+    # `hosts show` 本身就是要看明细列表，这里展开全部
+    print(hosts.describe(verbose=True))
     return 0
 
 
@@ -216,12 +217,25 @@ def cmd_status(a: argparse.Namespace) -> int:
     print('配置: 内置在代码中（不生成配置文件）')
     print(f'数据: {config.data_dir()}')
     print(f'DoH 端点: {", ".join(cfg.doh_endpoints)}')
-    print(f'接管域名: {", ".join(cfg.proxy_domains)}')
-    print(f'监听: {cfg.listen_host}:{cfg.listen_port} (hosts -> {cfg.hosts_target})')
-    print(f'上游证书校验: {cfg.verify_upstream}')
-    print(f'管理员权限: {hosts.is_admin()}')
+    # ★ 按域名族分组显示：49 个域名一行塞不下，终端会折成 4 行很难扫读
+    groups = config.domain_groups(cfg.proxy_domains)
+    print(f'接管域名（{len(groups)} 族，{len(cfg.proxy_domains)} 个）:')
+    for parent, members in groups:
+        extra = f'  及 {len(members) - 1} 个子域' if len(members) > 1 else ''
+        print(f'  {parent}{extra}')
+    # 监听地址与 hosts 目标相同时不重复写一遍
+    if cfg.hosts_target == cfg.listen_host:
+        print(f'监听: {cfg.listen_host}:{cfg.listen_port}（域名也指向这里）')
+    else:
+        print(
+            f'监听: {cfg.listen_host}:{cfg.listen_port}'
+            f'（域名指向 {cfg.hosts_target}）'
+        )
+    print(f'上游证书校验: {"已开启" if cfg.verify_upstream else "已关闭"}')
+    print(f'管理员权限: {"是" if hosts.is_admin() else "否"}')
     print(f'系统设置: {"已就绪" if ca.is_ca_trusted(config.data_dir() / "certs") else "未就绪"}')
-    print(hosts.describe())
+    # 默认只报条数，-v 才展开明细（同 hosts.describe 的说明）
+    print(hosts.describe(verbose=a.verbose))
     return 0
 
 
@@ -299,6 +313,14 @@ def _run() -> int:
     # 静默子进程：由提权父进程拉起，日志只写文件，父进程负责 tail 展示。
     if a.quiet:
         notice.set_quiet()
+
+    # ★ 唯一判断依据：有没有真实控制台（能否用文本展示）。
+    #   有 → 所有 notice.* 只走 log（stdout/stderr 可读），不弹窗；
+    #   无（双击 exe / 快捷方式 / pythonw）→ 弹窗是唯一反馈渠道。
+    #   ★ 包括 --status：它内部也会自己判断（有控制台就多行打印）。
+    if notice.has_console():
+        notice.disable_popups()
+        log.debug('有控制台：关闭弹窗，所有提示走 stdout/stderr')
 
     if a.cmd:
         # 各 cmd_* 函数都返回 int，这里只是显式转一下类型；

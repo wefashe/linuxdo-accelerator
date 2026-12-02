@@ -324,25 +324,40 @@ def _human_size(n: int) -> str:
 def _short_error(e: Exception) -> str:
     '''把异常压缩成用户能看懂的一句话；完整原因仍在 DEBUG 日志里。
 
-    异常链经常是「RuntimeError → ConnectionError → ConnectionResetError →
-    WinError」，全打出来就是三行堵墙。控制台只需要“哪个环节坏了”。
+    ★ 控制台是给用户看的，**绝不能**出现下面两类东西：
+      ① 类名：RuntimeError / OSError / TimeoutError
+      ② 实现术语：候选、会话、握手、轮次、探测
+      它们对用户没有任何意义，只会把错误信息堆成两三行墙。
+      完整异常链一律走 log.debug('错误详情: ...')，只进文件。
     '''
     msg = str(e)
-    if '无法解析' in msg:
-        return '上游域名解析失败'
+    if '无法解析' in msg or 'DNS' in msg:
+        return '域名解析失败'
     if isinstance(e, TimeoutError) or '超时' in msg:
-        return '上游超时'
+        return '连接超时'
     if (
         isinstance(e, ConnectionError)
         or 'ConnectionReset' in msg
         or '上游连接已断开' in msg
     ):
-        return '上游连接被重置'
-    if '握手失败' in msg:
-        return '上游握手失败'
+        return '连接被中断'
+    # 选 IP / 建会话失败的全部形态（代理内部术语，用户不需要知道）
+    if (
+        '所有候选均失败' in msg
+        or '候选均未' in msg
+        or '未建立可用会话' in msg
+        or '均未能建立' in msg
+        or '均失败' in msg
+    ):
+        return '暂时无法连接'
+    # ★ 必须放在 OSError 之前：ssl.SSLError 本身是 OSError 的子类，
+    #   否则它会先被下面的「网络错误」抢走。
+    if isinstance(e, ssl.SSLError) or '握手' in msg or 'TLS' in msg or 'SSL' in msg:
+        return '安全连接失败'
     if isinstance(e, OSError):
-        return f'网络错误（{type(e).__name__}）'
-    return f'{type(e).__name__}: {msg[:60]}'
+        return '网络错误'
+    # ★ 兜底也不带类名：宁可少说，不可泄露实现细节
+    return '连接失败'
 
 
 def _rewrite_mirror(
