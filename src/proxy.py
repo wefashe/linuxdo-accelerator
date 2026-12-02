@@ -1126,7 +1126,7 @@ def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
                 ips = transport.resolve_ips(host, cfg)
             else:
                 # linux.do / idcflare.com：保持原路径不变
-                ips = doh.addresses(host, cfg.doh_endpoints)
+                ips = doh.addresses(host, cfg.endpoints_for(host))
                 if ips:
                     transport.resolve_ips(host, cfg, known=ips)
             if not ips:

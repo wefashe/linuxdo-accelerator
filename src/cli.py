@@ -83,7 +83,7 @@ def cmd_resolve(a: argparse.Namespace) -> int:
     for host in a.domains:
         print(f'== {host}')
         try:
-            rec = doh.https_record(host, cfg.doh_endpoints)
+            rec = doh.https_record(host, cfg.endpoints_for(host))
         except (RuntimeError, OSError, ValueError) as e:
             print(f'   HTTPS RR 查询失败: {e}')
             continue

@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 DNS_MESSAGE = 'application/dns-message'
 
 # 单次查询的超时（秒）。太短会在网络差时误判失败，太长会让用户干等。
-TIMEOUT = 15.0
+TIMEOUT = 6.0
 
 # ── DNS 记录类型编号 ────────────────────────────────────────────────
 # 这些数字是 DNS 协议里写死的，来自 IANA 的分配表。
@@ -414,64 +414,28 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
         raise last
     raise RuntimeError('DoH 查询失败')
 
-
-def query_first(name: str, endpoints: list[str], qtype: int = TYPE_HTTPS) -> tuple[bytes, str]:
-    '''按顺序试多个 DoH 服务器，返回第一个成功的结果。
-
-    为什么要多个？
-    因为公共/私有 DoH 服务经常限流或临时不可用。备胎越多越不容易整个程序卡死。
-
-    返回：(响应字节, 成功的那个服务器地址)
-    全部失败时抛 RuntimeError，并把每个服务器的失败原因拼在消息里
-    —— 这样用户看日志能立刻知道是"网络不通"还是"被限流"。
-    '''
-    errors = []
-    for ep in endpoints:
-        try:
-            return query(ep, name, qtype), ep
-        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
-            # 记下这个服务器的失败原因，继续试下一个
-            errors.append(f'{ep}: {type(e).__name__}: {e}')
-    raise RuntimeError('所有 DoH 端点均失败 ->\n  ' + '\n  '.join(errors))
-
-
-def https_record(
-    name: str, endpoints: list[str], total_timeout: float = 5.0
-) -> HttpsRecord | None:
+def https_record(name: str, endpoints: list[str]) -> HttpsRecord | None:
     '''查询某个域名的 HTTPS 记录并解析。没有这条记录时返回 None。
 
-    ★ 为什么并发查所有端点（而不是像以前那样用 query_first 串行）：
-      ECH 查询是热路径——每个域名首次请求都要走一次。而单个 DoH 端点卡住
-      时要等满 TIMEOUT（15 秒），实测过 get('github.com') 花 15.8 秒。
-      并发后总耗时 ≈ 最快的那个端点（实测 0.2~0.7 秒），再用 total_timeout 封顶。
+    ★ 只问主端点（不并发、不回退）：
+      ECH 配置必须来自权威端点。实测 doh.pub / alidns 对 linux.do
+      返回污染数据（157.240.3.50 / 31.13.85.169），用了会导致握手被 RST。
 
-    ★ 任一端点返回了有效 HTTPS 记录就立即返回；
-      全部端点都说“没有”才返回 None（不因某个端点慢而无限等）。
+    ★ 为什么不并发查所有端点（曾经试过）：
+      并发会让污染端点先返回，以及无法区分“哪个端点是权威的”。
+      为避免单端点卡住时等满超时，把 doh.TIMEOUT 从 15 秒降到了 6 秒。
     '''
     if not endpoints:
         return None
-
-    pool = ThreadPoolExecutor(max_workers=min(8, len(endpoints)))
-    futures = {pool.submit(query, ep, name, TYPE_HTTPS): ep for ep in endpoints}
     try:
-        for fut in as_completed(futures, timeout=total_timeout):
-            try:
-                buf = fut.result()
-            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
-                # 单个端点失败不影响其他端点
-                log.debug('HTTPS 记录 %s 经 %s 失败: %s', name, futures[fut], type(e).__name__)
-                continue
-            for rtype, rdata in parse_records(buf):
-                if rtype == TYPE_HTTPS:
-                    # 正常情况下只会有一条；有多条时取第一条（通常优先级最高）
-                    return parse_https(rdata)
-    except FutureTimeout:
-        log.debug('HTTPS 记录 %s 查询超时（%.1fs）', name, total_timeout)
-    finally:
-        for f in futures:
-            f.cancel()
-        # wait=False：超时后的后台查询不阻塞主流程
-        pool.shutdown(wait=False)
+        buf = query(endpoints[0], name, TYPE_HTTPS)
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+        log.debug('HTTPS 记录 %s 查询失败: %s', name, type(e).__name__)
+        return None
+    for rtype, rdata in parse_records(buf):
+        if rtype == TYPE_HTTPS:
+            # 正常情况下只会有一条；有多条时取第一条（通常优先级最高）
+            return parse_https(rdata)
     return None
 
 
@@ -511,8 +475,11 @@ def addresses(
         return out
 
     if not multi:
-        # 原行为：第一个成功的端点，不做任何额外查询
-        buf, _ep = query_first(name, endpoints, qtype)
+        # ★ 只问主端点，绝不回退（与 multi=True 的关键区别）。
+        #   实测 doh.pub / alidns 对 linux.do 返回污染 IP
+        #   （157.240.3.50 / 31.13.85.169），用它建 TLS 会直接 RST。
+        #   宁可解析失败（有明确报错），也不能拿污染 IP 去撞墙。
+        buf = query(endpoints[0], name, qtype)
         return harvest(buf)
 
     seen: list[str] = []

@@ -52,6 +52,21 @@ log = logging.getLogger(__name__)
 # 这两个变量用来缓存路径计算结果。
 # 原因：导入模块时会连续调用几次 data_dir()，每次都重新算路径 + 建目录
 # 属于纯浪费，缓存起来只算一次。
+# GitHub 相关域名后缀。
+# ★ 这个判定不只 transport 用，Config 选 DoH 端点也要用（见 Config.endpoints_for）。
+#   放在这里避免循环导入（transport 已 import config）。
+GITHUB_SUFFIXES = ('github.com', 'githubusercontent.com', 'githubassets.com')
+
+
+def is_github_host(host: str) -> bool:
+    '''域名是否属于 GitHub 系列（含子域）。后缀匹配避免 notgithub.com 误判。'''
+    h = host.lower().rstrip('.')
+    return any(h == s or h.endswith('.' + s) for s in GITHUB_SUFFIXES)
+
+
+# 这两个变量用来缓存路径计算结果。
+# 原因：导入模块时会连续调用几次 data_dir()，每次都重新算路径 + 建目录
+# 属于纯浪费，缓存起来只算一次。
 _data_dir_cache: Path | None = None
 _log_dir_cache: Path | None = None
 
@@ -473,15 +488,18 @@ class Config:
     '''
 
     # ── DNS 相关 ────────────────────────────────────────────────
-    # 多个 DoH 服务器，并发查询后合并去重（见 doh.addresses 的 multi 参数）。
-    # ★ 为什么要 3 个：不同服务给的 IP 类型不一样——
-    #   实测 oaifree 给 140.82.x（GitHub 自有，慢）、
-    #   doh.pub / alidns 给 20.x（Azure，45~70ms）。
-    #   只用一个端点拿到的候选很单一，测速排序也救不回来。
-    #   公共 DoH（1.1.1.1 / dns.google）实测连不上，所以不列。
+    # 多个 DoH 服务器。★ 分两组，见下面的 doh_endpoints / github_doh_endpoints。
+    #   权威端点给所有域名用；GitHub 专用端点只给 GitHub 域名用。
     doh_endpoints: list[str] = field(
+        default_factory=lambda: ['https://aaa.ddd.oaifree.com/query-dns']
+    )
+    # GitHub 专用端点：**只对 GitHub 域名启用**（见 endpoints_for）。
+    # ★ 为什么要隔离：实测 doh.pub / alidns 对 linux.do 返回 Facebook IP
+    #   （157.240.3.50 / 31.13.85.169），用于 ECH 域名会让 TLS 握手直接 RST。
+    #   但它们对 GitHub 有价值——GitHub 的 DNS 污染只是“给另一条真实线路”，
+    #   而且这两个端点常给出更快的 Azure IP（实测 45~70ms）。
+    github_doh_endpoints: list[str] = field(
         default_factory=lambda: [
-            'https://aaa.ddd.oaifree.com/query-dns',
             'https://doh.pub/dns-query',
             'https://dns.alidns.com/dns-query',
         ]
@@ -652,6 +670,22 @@ class Config:
     #   2) 停止通道：向它发指令，让常驻进程自己还原 hosts 并退出
     #      （这样"关闭"不需要再弹一次管理员授权）
     control_port: int = 47823
+
+    def endpoints_for(self, host: str) -> list[str]:
+        '''按域名选 DoH 端点列表。
+
+        GitHub 域名 → 权威 + GitHub 专用（多撒网，候选更多）
+        其他域名   → **只用权威端点**（doh.pub / alidns 对 linux.do 等
+                     会返回 Facebook 段污染 IP，握手直接 RST）
+
+        ★ 不再按 Copilot / 网页细分组：
+          不同段的 IP 拿到错误的 Host 上，会在握手（证书不匹配）或
+          h2 预检（400/5xx）阶段被筛掉。因此让候选池尽量大、
+          由检查机制决定——比硬编码“哪类域名用哪个段”更耐得住 IP 变动。
+        '''
+        if is_github_host(host):
+            return self.doh_endpoints + self.github_doh_endpoints
+        return self.doh_endpoints
 
     @property
     def hosts_target(self) -> str:
@@ -825,7 +859,7 @@ class EchProvider:
         queried_ok = False
         try:
             log.debug('DoH 查询 %s 的 HTTPS RR', host)
-            rec = doh.https_record(host, self.cfg.doh_endpoints)
+            rec = doh.https_record(host, self.cfg.endpoints_for(host))
             queried_ok = True
             if rec and rec.ech:
                 self._store(host, rec.ech)
@@ -846,7 +880,9 @@ class EchProvider:
         if not queried_ok and fb and fb != host:
             log.debug('尝试共享密钥回退: %s', fb)
             try:
-                rec = doh.https_record(fb, self.cfg.doh_endpoints)
+                # fb 是回退域名（jsdelivr.com），但端点要按**原 host** 选：
+                # GitHub 能用国内 DoH，linux.do 只能问权威端点。
+                rec = doh.https_record(fb, self.cfg.endpoints_for(host))
                 if rec and rec.ech:
                     # 注意：这里把这个配置存成 host 的缓存。
                     # 前提是两者共用同一把密钥——本模块开头已验证过。

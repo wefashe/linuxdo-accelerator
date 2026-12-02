@@ -86,7 +86,7 @@ import h2.exceptions
 import utls
 
 import doh
-from config import Config
+from config import Config, is_github_host
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +95,14 @@ log = logging.getLogger(__name__)
 # 而 CF DNS 是轮询的，每次解析可能返回不同顺序的 IP。
 _ip_cache: dict[str, tuple[float, list[str]]] = {}
 _IP_CACHE_TTL = 600  # 10 分钟
+
+# 按 host 记住「上次验证通过」的 IP（含 h2 预检）。
+# ★ 为什么单独记：解析+测速+多次预检很贵（实测首次 2.5~6s），
+#   而同一个域名在一段时间内稳定可用同一个 IP。学下来后下次直接用它，
+#   命中失败才回去走完整流程并重新学习。
+# TTL 比 IP 缓存略短：IP 会因容量调度失效，10 分钟后重学。
+_good_ip: dict[str, tuple[float, str]] = {}
+_GOOD_IP_TTL = 600
 
 # 每个域名一把锁：同域名的 DoH 查询只跑一次，后到的等前一个结果。
 # 场景：预热线程和用户的首个请求几乎同时到达，不加锁会各查一次 DoH
@@ -263,11 +271,17 @@ def _resolve_ips_fresh(
         #   meta 内部已有自己的 deadline，外层只需给点调度余量。
         #   之前硬编码 2.5s，下调 meta 超时后整体还是慢。
         pool = ThreadPoolExecutor(max_workers=3)
-        sources = (
-            ('DoH', pool.submit(doh.addresses, host, cfg.doh_endpoints, multi=True)),
+        # ★ 三方全上，**不按域名细分组**：
+        #   GitHub 的段会混给所有 GitHub 子域名，拿到不合适 IP 时会在
+        #   握手（证书不匹配）或 h2 预检（400/5xx）阶段被筛掉。
+        #   与其硬编码“哪类域名用哪个段”，不如让检查机制决定——
+        #   IP 段会变，检查逻辑不会。
+        sources = [
+            ('DoH', pool.submit(doh.addresses, host, cfg.endpoints_for(host), multi=True)),
             ('meta', pool.submit(_github_meta_ips, cfg)),
             ('内置段表', pool.submit(_github_seed_ips)),
-        )
+        ]
+        sources = tuple(sources)
         deadline = time.time() + cfg.github_meta_timeout + 0.3
         counts: dict[str, object] = {}
         try:
@@ -307,7 +321,7 @@ def _resolve_ips_fresh(
         _add(known)
     else:
         try:
-            _add(doh.addresses(host, cfg.doh_endpoints))
+            _add(doh.addresses(host, cfg.endpoints_for(host)))
         except (RuntimeError, OSError, ValueError) as e:
             log.debug('DoH A 记录解析 %s 失败: %s', host, e)
 
@@ -446,14 +460,25 @@ def _rank_ips(ips: list[str], port: int = 443, timeout: float = 1.5) -> list[str
 #   ② meta API（官方权威段，带缓存，受速率限制）
 #   ③ 内置段表（写死，无网络依赖，永远可用）
 
-# GitHub 相关域名后缀：这些域名的 IP 段由 GitHub 自己公布
-_GITHUB_SUFFIXES = ('github.com', 'githubusercontent.com', 'githubassets.com')
+# GitHub 相关域名的判定（is_github_domain / is_github_host）集中在 config 里：
+# 端点选择（endpoints_for）和 transport 的取候选策略必须用同一套判定，
+# 否则两边不一致会又出现“一个地方当 GitHub、另一个地方不当”的 bug。
+# 这里只保留 IP 段相关的常量。
 
-# 内置段表。来源：GitHub 官方 meta API 的快照。
-# ★ 存的是「段」不是「具体 IP」：段多年稳定，段内哪个地址活着由测速决定。
-_GITHUB_SEED_RANGES = (
-    # Azure（meta 的 copilot 字段）：/28 小段，实测 45~70ms，比自有 IP 快 3~4 倍。
-    # ★ 排在前面：候选被总数截断时，这些更可能命中快速节点。
+# github.com 网页用：GitHub 自有段。
+# ★ 实测 h2 GET / 返回 200（延迟 200~800ms，亚洲线路不同）。
+_GITHUB_WEB_RANGES = (
+    '140.82.112.0/20',
+    '143.55.64.0/20',
+    '192.30.252.0/22',
+)
+
+# GitHub Copilot 专用：Azure 段。
+# ★ 它们延迟低（45~100ms），但**实测对 github.com 首页返回 400**——
+#   是 Copilot 的专用入口，不服务普通网页。
+#   只能给 api.githubcopilot.com / copilot-proxy 这类域名用。
+#   曾经把它们混入 github.com 的候选，排序后排第一，导致整站 400。
+_GITHUB_COPILOT_RANGES = (
     '20.247.166.64/28',
     '20.6.7.16/28',
     '57.155.223.240/28',
@@ -466,11 +491,10 @@ _GITHUB_SEED_RANGES = (
     '4.237.22.41/32',
     '20.87.245.9/32',
     '20.233.83.153/32',
-    # GitHub 自有：/20 大段，实测只有低位 .3~.8 在服务（高位 0% 可用）
-    '140.82.112.0/20',
-    '143.55.64.0/20',
-    '192.30.252.0/22',
 )
+
+# 内置段表：自有段（网页）+ Azure 段（Copilot）。两类都进候选池，
+# 合不适合由握手（证书匹配）和 h2 预检（400/5xx）筛掉。
 
 # meta API 结果的进程内缓存（(时间戳, 候选 IP 列表)）
 _github_meta_cache: tuple[float, list[str]] | None = None
@@ -483,10 +507,10 @@ def is_github_domain(host: str) -> bool:
     '''判断是否需要给这个域名补充 GitHub 候选 IP。
 
     公开函数：proxy 的预热也要用同一个判断，否则会走错路径。
-    后缀匹配而不是 endswith 裸串，避免 notgithub.com 被误判。
+    判定逻辑统一放在 config.is_github_host——端点选择和取候选策略
+    必须用同一套判定，否则两边不一致会出现“假 GitHub 域名”。
     '''
-    h = host.lower().rstrip('.')
-    return any(h == s or h.endswith('.' + s) for s in _GITHUB_SUFFIXES)
+    return is_github_host(host)
 
 
 def _sample_cidr(cidr: str, limit: int) -> list[str]:
@@ -512,9 +536,14 @@ def _sample_cidr(cidr: str, limit: int) -> list[str]:
 
 
 def _github_seed_ips(limit: int = 12) -> list[str]:
-    '''用内置段表采候选 IP。不依赖网络，永远可用。'''
+    '''用内置段表采候选 IP。不依赖网络，永远可用。
+
+    ★ 不再按域名选段：GitHub 自有段在前（网页用），Azure 段在后（Copilot）。
+      两类都进候选池，合不适合由握手 / h2 预检筛掉——
+      IP 段会变，检查逻辑不会，让机制决定比硬编码分组更耐得住变动。
+    '''
     out: list[str] = []
-    for cidr in _GITHUB_SEED_RANGES:
+    for cidr in _GITHUB_WEB_RANGES + _GITHUB_COPILOT_RANGES:
         out.extend(_sample_cidr(cidr, 2))
         if len(out) >= limit:
             break
@@ -624,7 +653,7 @@ def _github_meta_ips(cfg: Config) -> list[str]:
 
     try:
         addrs = doh.addresses(
-            'api.github.com', cfg.doh_endpoints, want=2,
+            'api.github.com', cfg.endpoints_for('api.github.com'), want=2,
             total_timeout=max(0.3, deadline - time.time()),
         )
     except (RuntimeError, OSError, ValueError) as e:
@@ -657,8 +686,10 @@ def _github_meta_ips(cfg: Config) -> list[str]:
         return []
 
     out: list[str] = []
-    # copilot 字段里是 Azure 段（实测最快），优先采
-    for key in ('copilot', 'web', 'api', 'git'):
+    # ★ 只采 web/api/git 三个字段——它们都是 GitHub 自有段（140.82.x）。
+    #   不采 copilot：那是 Azure 段，实测对 github.com 首页返回 400，
+    #   混进来会排序到最前面，导致整站打不开。
+    for key in ('web', 'api', 'git'):
         ranges = body.get(key)
         if not isinstance(ranges, list):
             continue
@@ -685,6 +716,7 @@ def open_tls(
     ech_bytes: bytes | None,
     port: int = 443,
     skip: set[str] | None = None,
+    only_ip: str | None = None,
 ) -> tuple[ssl.SSLSocket, str, utls.SSLContext]:
     '''建立一条带 ECH 的 TLS 连接。返回 (已握手的 socket, 实际连的 IP, context)。
 
@@ -697,6 +729,9 @@ def open_tls(
 
     skip：已经在上层验证失败过的 IP（例如 h2 预检超时），本轮直接跳过，
     不再浪费一次 TCP+TLS 握手去重复确认。
+
+    only_ip：只试这一个 IP（用于复用“上次学到的可用 IP”）。
+    指定它时不重解析、不清缓存——失败就失败，由调用方回去走完整流程。
 
     【★ 一个很容易踩的坑】
     utls 的 set_ech_configs() 不会修改原对象，而是**返回一个新的 context**。
@@ -717,9 +752,9 @@ def open_tls(
     last: Exception | None = None
     # 第一轮用缓存的 IP，全部失败后清缓存重新解析再试一次：
     # CF 边缘会轮换，缓存 10 分钟的旧 IP 若已下线，不清缓存会连续失败。
-    for attempt in range(2):
+    for attempt in range(1 if only_ip else 2):
         t_resolve = time.time()
-        ips = resolve_ips(host, cfg)
+        ips = [only_ip] if only_ip else resolve_ips(host, cfg)
         t_resolved = time.time()
         if not ips:
             raise RuntimeError(f'无法解析 {host} 的地址')
@@ -1660,53 +1695,98 @@ class _H2Pool:
           预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选，
           最多试 cfg.probe_max_tries 次。
         '''
-        tried: set[str] = set()
-        last: Exception | None = None
-        for _ in range(max(1, self.cfg.probe_max_tries)):
-            tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, skip=tried)
-            # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
-            # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
-            ech_ok = ech_effective(tls, host) if ech_bytes else False
-            sess = _H2Session(host, tls, ip, ctx, ech_ok)
-            # ★ 预检只对 GitHub 做（它才有多 IP 可供替换）。
-            #   linux.do / idcflare.com 保持原行为，不多付一个 HEAD 往返。
-            if is_github_domain(host):
-                t_probe = time.time()
-                try:
+        # ① 先试「上次学到的 IP」：命中就能省掉解析 + 测速 + 多次预检。
+        #    实测同一域名在十分钟内用同一个 IP 都是通的。
+        learned = _good_ip.get(host)
+        if learned and time.time() - learned[0] < _GOOD_IP_TTL:
+            try:
+                tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=learned[1])
+                ech_ok = ech_effective(tls, host) if ech_bytes else False
+                sess = _H2Session(host, tls, ip, ctx, ech_ok)
+                if is_github_domain(host):
                     self._probe(host, sess)
-                except Exception as e:  # noqa: BLE001
-                    # 预检失败：这个 IP 的 h2 层不可用，关掉会话换下一个
-                    tried.add(ip)
-                    sess.close()
-                    last = e
-                    log.debug(
-                        '[probe] %s %s 预检失败 %s: %s（耗时 %.0fms），换下一个',
-                        host, ip, type(e).__name__, e, (time.time() - t_probe) * 1000,
-                    )
-                    continue
+                log.debug('[learn] %s 复用已学 IP %s', host, ip)
+                return sess
+            except Exception as e:  # noqa: BLE001
                 log.debug(
-                    '[probe] %s %s 预检通过 %.0fms',
-                    host, ip, (time.time() - t_probe) * 1000,
+                    '[learn] %s 已学 IP %s 失效: %s，重新学习',
+                    host, learned[1], type(e).__name__,
                 )
-            log.debug('新建 h2 会话 %s (%s)', host, ip)
-            return sess
+                _good_ip.pop(host, None)
+
+        # ② 完整流程：最多两轮。第一轮用当前候选，全失败后清 IP 缓存
+        #    重新解析（会重新测速排序），再试一轮。
+        last: Exception | None = None
+        for round_no in range(2):
+            tried: set[str] = set()
+            for _ in range(max(1, self.cfg.probe_max_tries)):
+                try:
+                    tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, skip=tried)
+                except Exception as e:  # noqa: BLE001
+                    # open_tls 已试完这一批候选（含它自己的清缓存重解析）
+                    last = e
+                    break
+                # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
+                # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
+                ech_ok = ech_effective(tls, host) if ech_bytes else False
+                sess = _H2Session(host, tls, ip, ctx, ech_ok)
+                # ★ 预检只对 GitHub 做（它才有多 IP 可供替换）。
+                #   linux.do / idcflare.com 保持原行为，不多付一个 HEAD 往返。
+                if is_github_domain(host):
+                    t_probe = time.time()
+                    try:
+                        self._probe(host, sess)
+                    except Exception as e:  # noqa: BLE001
+                        # 预检失败：这个 IP 不服务这个域名，关掉换下一个
+                        tried.add(ip)
+                        sess.close()
+                        last = e
+                        log.debug(
+                            '[probe] %s %s 预检失败 %s: %s（耗时 %.0fms），换下一个',
+                            host, ip, type(e).__name__, e, (time.time() - t_probe) * 1000,
+                        )
+                        continue
+                    log.debug(
+                        '[probe] %s %s 预检通过 %.0fms',
+                        host, ip, (time.time() - t_probe) * 1000,
+                    )
+                # ★ 学到：这个 IP 对这个域名真的可用（握手 + 预检都过了）。
+                #   下次这个域名直接取它，省掉整条解析/测速/预检链路。
+                _good_ip[host] = (time.time(), ip)
+                log.debug('新建 h2 会话 %s (%s)', host, ip)
+                return sess
+            if round_no == 0:
+                # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
+                _ip_cache.pop(host, None)
+                log.debug('[learn] %s 首轮全失败，清 IP 缓存重新解析后重试', host)
         raise RuntimeError(
-            f'{host} 连续 {self.cfg.probe_max_tries} 个候选都未通过预检: '
+            f'{host} 连续 {self.cfg.probe_max_tries * 2} 次尝试均未建立可用会话: '
             f'{type(last).__name__}: {last}'
         )
 
     def _probe(self, host: str, sess: _H2Session) -> None:
         '''用一个 HEAD / 确认该 IP 真的在服务这个域名。
 
-        判据：只要收到 HTTP 响应头就算健康——404 / 403 / 405 都说明
-        服务器在应答；只有「连响应头都收不到」才判为不可用。
+        ★ 判据（按状态码，不能只看“有没有响应”）：
+          2xx / 3xx          → 健康
+          403 / 404 / 405    → 健康：服务器在服务这个域名，只是根路径
+                               没内容、不允许 HEAD、或需要认证
+          400 / 5xx          → **不健康**，抛异常让调用方换下一个
+
+        ★ 为什么 400 必须判失败（这是之前的真 bug）：
+          GitHub Copilot 的 Azure 入口（20.x / 57.x）会回 400 Bad Request
+          ——它明确拒绝服务普通 github.com 网页。旧判据是“收到响应就算
+          健康”，于是 400 也放行了，用户看到的就是整站 400。
 
         成本：每个新会话多一个 HEAD 往返（实测 100~300ms）。
         会话会被池化复用，所以这个成本只在新建连接时付一次。
         '''
-        sess.request(
+        resp = sess.request(
             host, '/', 'HEAD', None, None, timeout=self.cfg.probe_timeout
         )
+        status = resp.status
+        if status == 400 or status >= 500:
+            raise RuntimeError(f'上游返回 {status}（这个 IP 不服务 {host}）')
 
     def get(self, host: str, ech_bytes: bytes | None) -> _H2Session:
         '''取一条可用的 h2 会话；没有就（单飞）新建一条。
