@@ -467,6 +467,11 @@ def toggle(cfg: config.Config) -> int:
                 config.is_verbose(),
                 console_stream=sys.stderr or sys.stdout,
                 detailed_console=True,
+                # ★ 本进程只负责 tail 子进程的日志，用「写完就关」的
+                #   handler：与子进程共用 accelerator.log 时，若长期持有
+                #   句柄，子进程轮转的 rename 会被占用而失败（logging
+                #   随后静默丢弃写入）。见 config._FlushCloseFileHandler。
+                file_logging=False,
             )
 
             # ★ 先记下当前日志大小，作为 tail 的起点。

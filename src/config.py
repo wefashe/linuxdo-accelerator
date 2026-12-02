@@ -33,6 +33,7 @@ Cloudflare 全球边缘共用同一组 ECH 密钥。实测 linux.do 和 jsdelivr
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import os
 import queue
 import shutil
@@ -305,6 +306,80 @@ class _AsyncConsoleStream:
                 self._idle.set()
 
 
+class _FlushCloseFileHandler(logging.FileHandler):
+    '''写一条就关文件的 handler。
+
+    ★ 为什么需要它：父进程（tail 模式）只写 2~3 条决策日志，但如果像
+      普通 FileHandler 那样一直持有句柄，子进程到 2MB 轮转时 rename
+      会被占用而失败，logging 随后**静默丢弃所有写入**（实测日志卡死）。
+      每写完就关、下次写再开，句柄几乎一直是空闲的。
+    ★ 为什么不用 handler.close()：它会把 handler 标记成 _closed，
+      之后 handle() 直接不再调 emit，等于永久停写。这里只关 stream。
+    ★ append 模式下多个进程少量写是安全的（每行一次 write）。
+    '''
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # 父类 emit 在 stream 为 None 时会自动重新打开文件
+        super().emit(record)
+        self.acquire()
+        try:
+            if self.stream is not None:
+                self.stream.flush()
+                self.stream.close()
+                self.stream = None
+        except Exception:  # noqa: BLE001  关不掉也不应该影响主流程
+            pass
+        finally:
+            self.release()
+
+
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    '''轮转失败时继续写原文件，而不是静默停写。
+
+    ★ RotatingFileHandler.doRollover() 在 Windows 上很容易失败：
+      只要 accelerator.log 还被**任何**其他句柄打开（杀毒软件扫描、
+      编辑器、PowerShell 的 Get-Content、上一个进程的残留句柄），
+      os.rename() 就会抛 PermissionError。
+      而 logging 的默认错误处理会把这次及**之后所有**写入静默丢弃
+      —— 表现就是“日志毫无征兆地停掉”（本文件踩过）。
+    ★ 这里降级为「轮转失败也继续写原文件」：文件会超过 2MB，
+      但日志不会丢。对排查工具来说，不丢比文件小重要。
+    ★ 失败后 SKIP_ROLLOVER_SECONDS 内不再重试，否则每条日志都会
+      去 rename 一次并抛一次异常。
+    '''
+
+    # 失败后这么久内不再重试轮转。60 秒：归档够及时，又不至于每条日志
+    # 都去 rename 一次并抛一次异常。（文件在这 60 秒里会继续变大，日志不丢）
+    SKIP_ROLLOVER_SECONDS = 60.0
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._skip_rollover_until = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        # 刚失败过：暂时放弃轮转（文件会变大，但不会刷屏也不会丢日志）
+        if time.time() < self._skip_rollover_until:
+            return False
+        # ★ 父类返回的是 0/1（int），这里统一成 bool
+        return bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError as e:
+            self._skip_rollover_until = time.time() + self.SKIP_ROLLOVER_SECONDS
+            # 父类失败前已经关掉了 stream，这里必须重新打开，否则写入会全丢
+            if self.stream is None:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    return
+            log.debug(
+                '日志轮转失败（%s: %s），%d 秒内不再尝试，继续写入原文件',
+                type(e).__name__, e, self.SKIP_ROLLOVER_SECONDS,
+            )
+
+
 def drain_console(timeout: float = 1.0) -> None:
     '''把积压的控制台日志写完（退出前调一次）。
 
@@ -321,6 +396,7 @@ def configure_logging(
     verbose: bool = False,
     console_stream=None,
     detailed_console: bool = False,
+    file_logging: bool = True,
 ) -> None:
     '''配置日志：一次调用，配出两套不同用途的输出。
 
@@ -356,7 +432,6 @@ def configure_logging(
     那时就需要把日志**重新绑定**到新的控制台流上。
     所以这个函数每次都会先清空旧 handler，再按新参数重建。
     '''
-    import logging.handlers
 
     log.debug(
         'configure_logging: 开始配置日志（控制台输出=%s 详细格式=%s 调试模式=%s）',
@@ -411,13 +486,26 @@ def configure_logging(
         console_desc = f'level={logging.getLevelName(ch.level)} detailed={detailed_console}'
 
     # ④ 文件 handler（排错视角）
+    # ★ file_logging=False 用于「父进程 tail 子进程日志」的场景：
+    #   两个进程都持有 accelerator.log 的句柄，Windows 下轮转时 rename
+    #   会因被另一个句柄占用而失败，logging 随后**静默丢弃所有后续写入**
+    #   （实测现象：日志卡在 2MB 不再增长、.1/.2 消失）。
+    #   所以父进程改用「写完就关」的 handler，句柄只在写的那一瞬间存在。
+    _log_path = log_dir() / 'accelerator.log'
     try:
-        fh = logging.handlers.RotatingFileHandler(
-            log_dir() / 'accelerator.log',
-            maxBytes=2_000_000,  # 单文件 2MB
-            backupCount=3,       # 最多留 3 个历史文件（.1 .2 .3）
-            encoding='utf-8',
-        )
+        fh: logging.Handler
+        if file_logging:
+            fh = _SafeRotatingFileHandler(
+                _log_path,
+                maxBytes=2_000_000,  # 单文件 2MB
+                backupCount=3,       # 最多留 3 个历史文件（.1 .2 .3）
+                encoding='utf-8',
+            )
+        else:
+            # ★ 写同一个文件，但每写完立即释放句柄。
+            #   这样日志不分裂，且轮转时不会因为“另一个进程还拿着文件”
+            #   而 rename 失败（Windows 下那就是静默停写）。
+            fh = _FlushCloseFileHandler(_log_path, encoding='utf-8')
         # 格式里的占位符含义：
         #   %(asctime)s.%(msecs)03d → 时间 + 三位毫秒
         #   %(levelname)-7s          → 级别（左对齐补空格，便于肉眼对齐）
@@ -436,7 +524,7 @@ def configure_logging(
         root.addHandler(fh)
         log.debug(
             'configure_logging: 文件日志已就绪（路径=%s 级别=DEBUG 单文件2MB 保留3份）',
-            log_dir() / 'accelerator.log',
+            _log_path,
         )
         # ★ 控制台 handler 的级别只能到这里才能记:之前打的话，
         #   文件 handler 还没装，而控制台 handler 自己是 INFO，DEBUG 会被过滤，

@@ -647,7 +647,7 @@ MAX_H2_BODY = 16 * 1024 * 1024
 
 
 class _DaemonPool:
-    '''极简线程池：固定数量的 **daemon** 线程 + 任务队列。
+    '''弹性 **daemon** 线程池：按需创建、空闲回收，workers 只是**上限**。
 
     【为什么不用 concurrent.futures.ThreadPoolExecutor】
     它的工作线程是 **non-daemon** 的。解释器退出时会 join 这些线程，
@@ -656,20 +656,59 @@ class _DaemonPool:
     看起来完全就像“关不掉”。
 
     daemon 线程在解释器退出时直接被终止，不会拖住退出。
+
+    【为什么是弹性的】
+    固定池在两种场景都不合适：
+      - 打开网页的瞬间会同时涌入上百个请求（实测排队 depth 峰值 70），
+        而其中相当一部分只是阻塞在「等建会话」的锁上，白占线程；
+      - 空闲时那些线程纯属占着（每个线程有栈内存 + 调度开销）。
+    所以只在上限内按需创建，空闲超过 IDLE_TIMEOUT 就退出，
+    只留 MIN_IDLE 个作为“接单口”，避免每个新请求都触发一次线程创建。
     '''
 
+    # 空闲这么久就释放（除保留的最小值外）
+    IDLE_TIMEOUT = 60.0
+    # 至少保留几个常驻线程：太少会让每个突发请求的第一下都要新建线程
+    MIN_IDLE = 1
+
     def __init__(self, workers: int, name: str = 'h2fwd') -> None:
+        # ★ workers 现在是**上限**（并发峰值），不是常驻数量
+        self._max = max(1, workers)
         self._queue: queue.Queue = queue.Queue()
-        self._active = 0
-        self._active_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._active = 0    # 正在执行任务的线程数
+        self._waiting = 0   # 正阻塞在 queue.get() 的空闲线程数
+        self._spawned = 0   # 当前存活线程总数
+        self._seq = 0
         self._name = name
-        for i in range(workers):
-            threading.Thread(target=self._run, name=f'{name}-{i}', daemon=True).start()
+        # 先起一个，让空闲期也有“接单口”
+        with self._lock:
+            self._spawn()
+
+    def _spawn(self) -> None:
+        '''新建一个工作线程（调用时须持 self._lock）。'''
+        self._spawned += 1
+        self._seq += 1
+        threading.Thread(
+            target=self._run, name=f'{self._name}-{self._seq}', daemon=True
+        ).start()
 
     def _run(self) -> None:
         while True:
-            fn, args = self._queue.get()
-            with self._active_lock:
+            with self._lock:
+                self._waiting += 1
+            try:
+                fn, args = self._queue.get(timeout=self.IDLE_TIMEOUT)
+            except queue.Empty:
+                with self._lock:
+                    self._waiting -= 1
+                    # 超出最小保留数就先退出；下次 submit 会按需拉起
+                    if self._spawned > self.MIN_IDLE:
+                        self._spawned -= 1
+                        return
+                continue
+            with self._lock:
+                self._waiting -= 1
                 self._active += 1
             t0 = time.time()
             try:
@@ -678,7 +717,7 @@ class _DaemonPool:
                 log.debug('线程池任务异常: %s', e)
             finally:
                 dt = time.time() - t0
-                with self._active_lock:
+                with self._lock:
                     self._active -= 1
                     active = self._active
                 # [perf] 单个任务超过 5 秒 = 可能在占住 worker（长轮询就是典型）。
@@ -695,20 +734,31 @@ class _DaemonPool:
         if depth > 0 and depth % 10 == 0:
             log.debug('[perf] %s 排队 depth=%d', self._name, depth)
         self._queue.put((fn, args))
+        # ★ 扩容判定：队列里的积压比空闲线程还多，且没到上限 → 补一个。
+        #   不能只判「空闲线程为 0」：那会在“所有线程都在等建会话锁”时
+        #   才扩容，而那时请求已经堆很久了。
+        with self._lock:
+            if self._queue.qsize() > self._waiting and self._spawned < self._max:
+                self._spawn()
 
 
 # 转发线程池：按域名族分开，不同站点互不抢 worker。
 #
-# 之前所有站点共用一个 32 worker 池，github 的慢请求（链路 ~22KB/s）
-# 会把 linux.do / idcflare 也拖慢（实测 depth 涨到 90）。现在每个
-# 域名族一个池：
-#   linux.do（含所有子域）  32 worker
-#   idcflare.com           32 worker
-#   github.com / githubusercontent.com / githubassets.com  8 worker（慢）
-# 池是懒创建的，配置里新增域名族时会自动多一个池。
+# 每个域名族一个池，**workers 是并发上限**（池是弹性的：按需创建、
+# 空闲 60s 回收，常驻只留 1 个）。所以可以放心把上限设高：
+#   平时只有几个线程在跑，不会白占资源；突发时又能拉起来。
+#
+# 上限的由来（实测）：打开一个 Discourse 页面会在几秒内涌入 300+ 个请求，
+# 而其中最多 30 个同时阻塞在「等建会话锁」上。固定 32 上限时，
+# 剩下 2 个 worker 要消化其余请求，队列积压到 depth=70，
+# 单请求被拖到 4.3s。提到 64 后，等锁的那 30 个之外仍有 34 个可用。
+#
+#   linux.do（含所有子域）  64 上限
+#   idcflare.com           64 上限
+#   github.com / githubusercontent.com / githubassets.com  16 上限（链路慢）
 _SLOW_POOL_KEYS = ('github.com', 'githubusercontent.com', 'githubassets.com')
-_DEFAULT_POOL_WORKERS = 32
-_SLOW_POOL_WORKERS = 8
+_DEFAULT_POOL_WORKERS = 64
+_SLOW_POOL_WORKERS = 16
 
 _pools: dict[str, _DaemonPool] = {}
 _pools_lock = threading.Lock()
@@ -736,7 +786,7 @@ def _get_pool(key: str) -> _DaemonPool:
         if pool is None:
             if key == '(other)':
                 # 未知 host 只会得到 421，几个 worker 就够
-                workers = 4
+                workers = 8
             elif key in _SLOW_POOL_KEYS:
                 workers = _SLOW_POOL_WORKERS
             else:
@@ -847,6 +897,25 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     end_stream=False,
                 )
                 conn.send_data(stream_id, body, end_stream=True)
+                _queue_locked()
+            except h2.exceptions.H2Error:
+                pass
+
+    def _reset_stream(stream_id: int) -> None:
+        '''重置一条流，让浏览器走它自己的网络错误处理。
+
+        ★ 为什么不自造 502 页面：目标服务器连一个字节都没返回时，
+          任何“页面”都是我们编的。直接 reset 掉这条流，浏览器会显示
+          它自己的「无法访问此网站 / ERR_CONNECTION_RESET」，与真实
+          服务器不可达时的体验完全一致，页面上不留任何代理痕迹。
+        ★ 只要上游回了任何 HTTP 响应（含 4xx/5xx），它会被原样透传，
+          根本走不到这里。
+        '''
+        with state_lock:
+            if closing.is_set():
+                return
+            try:
+                conn.reset_stream(stream_id)
                 _queue_locked()
             except h2.exceptions.H2Error:
                 pass
@@ -978,9 +1047,11 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
         '''在池线程里转发一个请求并回写响应。'''
         try:
             if not host or not cfg.matches(host):
-                # 421 Misdirected Request：字面意思“你找错人了”，
-                # 比 404 更能说明“这个域名不归本代理管”。
-                _send_simple(stream_id, 421, f'本代理只接管: {", ".join(cfg.proxy_domains)}')
+                # 421 Misdirected Request：字面意思“你找错人了”。
+                # ★ 响应体不列接管域名（那是内部配置），只给一句标准说明；
+                #   到底哪个 host 没被接管，日志里有。
+                log.debug('域名 %s 不在接管列表，返回 421', host or '(空)')
+                _send_simple(stream_id, 421, '请求被导向错误的服务器')
                 return
 
             # 转发（含：镜像重写、ECH 获取、多镜像回退）
@@ -1070,7 +1141,9 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 method, _short(path), '-', '-', _short_error(e), host,
             )
             log.debug('错误详情：%s: %s', type(e).__name__, e)
-            _send_simple(stream_id, 502, f'{type(e).__name__}: {e}')
+            # ★ 不返回任何自造响应：直接重置这条流，让浏览器显示它自己的
+            #   「无法访问此网站」。页面上不会出现任何代理的痕迹。
+            _reset_stream(stream_id)
         except Exception as e:  # noqa: BLE001
             # 内部错误：浏览器已经拿到 500，控制台不需要再喷异常细节
             log.debug('处理请求时出现意外错误：%s', e, exc_info=True)
@@ -1218,7 +1291,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
             host = req.host
             if not host or not cfg.matches(host):
                 log.debug('域名 %s 不在接管列表，返回 421', host or '(空)')
-                _error(tls, 421, 'Misdirected Request', f'本代理只接管: {", ".join(cfg.proxy_domains)}')
+                _error(tls, 421, 'Misdirected Request', '请求被导向错误的服务器')
                 break
             fwd = {k: v for k, v in req.headers if k.lower() not in HOP_BY_HOP and k.lower() != 'host'}
             t0 = time.time()
@@ -1249,7 +1322,8 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                     req.method, _short(req.target), '-', '-', _short_error(e), host,
                 )
                 log.debug('错误详情：%s: %s', type(e).__name__, e)
-                _error(tls, 502, 'Bad Gateway', f'{type(e).__name__}: {e}')
+                # ★ 同上：不返回自造响应，直接断开连接（浏览器走自己的
+                #   网络错误处理）
                 break
             if not req.keep_alive:
                 break
