@@ -87,6 +87,67 @@ def set_console_title(title: str) -> None:
         pass
 
 
+def _disable_quick_edit() -> None:
+    '''关掉**自建控制台窗口**的「快速编辑」模式。
+
+    只用于 AllocConsole 出来的窗口（双击 exe 的主路径）：那个窗口会
+    长时间挂着给普通用户看日志，快速编辑一旦被拖选，所有 WriteConsole
+    就被冻住，整屏日志停摆、看起来像程序死了（_AsyncConsoleStream 只是
+    保住业务线程不被拖死，界面仍然不动）。代价是窗口内不能鼠标框选复制
+    ——要复制日志请看日志文件。
+
+    ★ 复用的外部终端（cmd / Windows Terminal）**故意不碰**：那条路径
+      是调试场景，本来就不该长时间挂着，用户更需要能框选复制日志；
+      而且改了用户的终端设置还得负责还原，不值得。
+
+    ★ ENABLE_QUICK_EDIT_MODE 是**输入**模式位（GetConsoleMode /
+      SetConsoleMode 对输入句柄用），拿输出句柄设置是无效的；
+      所以这里开 CONIN$，而不是 GetStdHandle(STD_OUTPUT_HANDLE)。
+    '''
+    ENABLE_QUICK_EDIT_MODE = 0x0040
+    ENABLE_EXTENDED_FLAGS = 0x0080
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    OPEN_EXISTING = 3
+    try:
+        # 句柄返回值必须显式声明为指针（默认 int 在 64 位下会截断）；
+        # 用独立实例，不影响 has_console / set_console_title 用的
+        # ctypes.windll.kernel32 的默认签名。
+        k32 = ctypes.WinDLL('kernel32')
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        k32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        # 开 CONIN$：快速编辑是输入模式位，输出句柄上设置无效；
+        # 比 GetStdHandle(-10) 稳——stdin 被重定向时仍能拿到真控制台。
+        handle = k32.CreateFileW(
+            'CONIN$', GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None,
+        )
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return
+        try:
+            mode = ctypes.c_uint32()
+            if not k32.GetConsoleMode(handle, ctypes.byref(mode)):
+                return
+            k32.SetConsoleMode(
+                handle,
+                (mode.value | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE,
+            )
+        finally:
+            k32.CloseHandle(handle)
+    except (AttributeError, OSError):
+        # 非 Windows / 拿不到控制台：不应影响程序启动
+        pass
+
+
 def ensure_console():
     '''按需创建控制台窗口，返回可写的流；拿不到返回 None。
 
@@ -107,6 +168,7 @@ def ensure_console():
 
     # 已经有真实控制台（命令行 / cmd 里跑 exe）就直接复用，不再另开一个。
     # 用 GetConsoleWindow 判断，不看 sys.stdout 的状态（原因见 has_console）。
+    # ★ 这里**不动**快速编辑：调试场景需要框选复制日志（见 _disable_quick_edit）。
     if has_console():
         out = sys.stdout
         if out is not None:
@@ -119,6 +181,8 @@ def ensure_console():
         kernel32.SetConsoleOutputCP(65001)  # UTF-8，否则中文日志是乱码
         kernel32.SetConsoleCP(65001)
         set_console_title('linux.do 加速器')
+        # 拖选即冻结输出的根源就在这里，必须在开窗后立刻关掉
+        _disable_quick_edit()
         _console_stream = open('CONOUT$', 'w', encoding='utf-8', buffering=1, errors='replace')
         sys.stdout = _console_stream
         sys.stderr = _console_stream
