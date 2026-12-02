@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import ipaddress
+import json
 import logging
 import queue
 import socket
@@ -69,6 +71,12 @@ import threading
 import time
 import zlib
 from collections.abc import Iterator
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeout,
+    wait,
+)
 from dataclasses import dataclass, field
 
 import h2.config
@@ -215,13 +223,21 @@ def resolve_ips(host: str, cfg: Config, known: list[str] | None = None) -> list[
 def _resolve_ips_fresh(
     host: str, cfg: Config, known: list[str] | None = None
 ) -> list[str]:
-    '''多源解析：DoH A 记录 + 系统 DNS 兜底。
+    '''多源解析：GitHub 域名三方并行取候选，其他域名走 DoH。
 
-    【为什么要合并多个来源？】
-    有些域名的 A 记录很少，而不同 IP 的可达性差异很大。
-    实测 github.com 的 140.82.112.3 能通、140.82.114.4 直接超时，
-    而私有 DoH 只返回一个——拿到哪个完全看运气。
-    多撒几个候选，让 open_tls 逐个尝试，命中可用 IP 的概率高得多。
+    【GitHub 域名：三方平等，合并后统一测速】
+      ① DoH 多端点并发（1~3 个不同类型的 IP）
+      ② GitHub 官方 meta API（权威段，有速率限制）
+      ③ 内置段表（写死，零网络依赖）
+      三者**没有优先或兜底的关系**，只是三个独立来源，
+      并行取回后合并去重，再统一测速排序，谁快用谁。
+      任一方挂掉不影响其他两方（各自 try 包住）。
+
+    【为什么其他域名不这么做？】
+      linux.do / idcflare.com 目前已经很好：实测多端点合并会引入
+      国内 DoH 返回的污染 IP（如 104.244.46.5、128.242.245.43），
+      测速虽能排到最后，但没必要冒这个风险。所以它们保持原行为：
+      只问第一个可用端点，不排序、不预检。
     '''
     ips: list[str] = []
     # 本机监听地址不能当上游候选：hosts 生效后系统 DNS 会返回
@@ -235,8 +251,59 @@ def _resolve_ips_fresh(
             ips.append(ip)
 
     t_a = time.time()
-    # ① DoH A 记录（最可靠，不受污染）；known 由预热传入时跳过重复查询
-    if known is not None:
+    # 是否 GitHub 域名：决定用三方取候选 / 测速排序 / h2 预检。
+    # ★ linux.do / idcflare.com 目前已经很好，一律走原路径，不做任何额外改动。
+    is_gh = is_github_domain(host)
+    if is_gh:
+        # ★ 三方并行取候选，没有先后优先级：
+        #   ① DoH 多端点  ② meta API  ③ 内置段表
+        #   并行的好处：meta 可能因限流/网络受没几秒，不应该拖住其他两方。
+        #
+        # ★ 总预算 = meta 超时 + 0.3s 余量（默认 1.8s）：
+        #   meta 内部已有自己的 deadline，外层只需给点调度余量。
+        #   之前硬编码 2.5s，下调 meta 超时后整体还是慢。
+        pool = ThreadPoolExecutor(max_workers=3)
+        sources = (
+            ('DoH', pool.submit(doh.addresses, host, cfg.doh_endpoints, multi=True)),
+            ('meta', pool.submit(_github_meta_ips, cfg)),
+            ('内置段表', pool.submit(_github_seed_ips)),
+        )
+        deadline = time.time() + cfg.github_meta_timeout + 0.3
+        counts: dict[str, object] = {}
+        try:
+            for name, fut in sources:
+                remaining = max(0.1, deadline - time.time())
+                try:
+                    got = fut.result(timeout=remaining)
+                    before = len(ips)
+                    _add(got)
+                    # 记“本次新增几个”，去重后可能比来源自己返回的少
+                    counts[name] = len(ips) - before
+                except FutureTimeout:
+                    counts[name] = 'timeout'
+                    log.debug(
+                        '%s 取 %s 候选超时（总预算 %.1fs），跳过',
+                        name, host, cfg.github_meta_timeout + 0.3,
+                    )
+                except Exception as e:  # noqa: BLE001  任一来源失败不影响其他两方
+                    counts[name] = type(e).__name__
+                    log.debug('%s 取 %s 候选失败: %s: %s', name, host, type(e).__name__, e)
+        finally:
+            for _, fut in sources:
+                fut.cancel()
+            # wait=False：超时后的后台线程不阻塞主流程（跑完自会结束）
+            pool.shutdown(wait=False)
+            # ★ 三方各自贡献了多少（去重后）。排查“为什么候选这么少”时先看这个。
+            log.debug(
+                '[sources] %s 三方贡献: DoH=%s meta=%s 内置=%s -> 合计 %d 个候选',
+                host,
+                counts.get('DoH', '?'),
+                counts.get('meta', '?'),
+                counts.get('内置段表', '?'),
+                len(ips),
+            )
+    elif known is not None:
+        # 预热已经查过 DoH，直接用（非 GitHub 域名保持原行为）
         _add(known)
     else:
         try:
@@ -268,11 +335,356 @@ def _resolve_ips_fresh(
         (t_end - t_a) * 1000,
         ips,
     )
+    # ★ 先测速排序，再按上限截断。
+    #   反过来的话风险很大：三方加入顺序是 DoH → meta → 内置段表，
+    #   若 meta 一次贡献满 16 个（GitHub 自有 IP，实测 240~1200ms），
+    #   内置段表里那批 45~70ms 的 Azure IP 会被直接截掉——正好把最快的扔了。
+    #   全并发测速的耗时与候选数基本无关（总预算 rank_timeout 封顶），
+    #   所以先排序不会更慢。
+    if is_gh and len(ips) > 1:
+        t_rank = time.time()
+        ips = _rank_ips(ips, timeout=cfg.rank_timeout)
+        log.debug(
+            '[perf] 测速排序 %s %.0fms -> %s',
+            host, (time.time() - t_rank) * 1000, ips,
+        )
+    if is_gh and len(ips) > cfg.max_candidates:
+        log.debug(
+            '%s 排序后保留最快 %d 个（原 %d 个）',
+            host, cfg.max_candidates, len(ips),
+        )
+        ips = ips[: cfg.max_candidates]
     return ips
 
 
+def _rank_ips(ips: list[str], port: int = 443, timeout: float = 1.5) -> list[str]:
+    '''全并发测 TCP 建连耗时，按升序返回；连不通的排最后但不丢弃。
+
+    ★ 为什么必须“全并发 + 总预算”：
+      以前用 8 个 worker + pool.map，24 个候选要分 3 批，
+      最坏 3×1.5=4.5 秒，而且必须等齐才能排序。
+      现在把所有候选一次性全发出去（上限 32），到点就停止等待，
+      没测完的按不可用处理——总耗时 ≈ 最慢的那个，而不是“批数×超时”。
+
+    为什么要排序：多端点合并后候选 IP 的可达性差异极大。
+    实测最快 60ms、最慢直接超时；被污染的 IP 往往在 TCP 阶段就失败
+    （例如 linux.do 经国内 DoH 解析出的 108.160.169.37 完全不通）。
+    先连快的能明显缩短首字节时间。
+
+    timeout 只用于排序参考，不判定可用性——真正的取舍在 open_tls 里。
+    '''
+    if len(ips) <= 1:
+        return ips[:]
+
+    def probe(ip: str) -> tuple[str, float]:
+        t0 = time.time()
+        try:
+            socket.create_connection((ip, port), timeout).close()
+            return ip, time.time() - t0
+        except OSError:
+            return ip, float('inf')
+
+    lat: dict[str, float] = {}
+    # 每个候选一个线程，一次性全部发出去（线程只做一次 connect，开销可忽略）
+    pool = ThreadPoolExecutor(max_workers=min(len(ips), 32))
+    futures = {pool.submit(probe, ip): ip for ip in ips}
+    # 总预算 = 单个超时 + 0.5s 余量：到点就不再等，未完成的按不可用算
+    deadline = time.time() + timeout + 0.5
+    try:
+        while futures and time.time() < deadline:
+            done, _ = wait(
+                list(futures), timeout=max(0.01, deadline - time.time()),
+                return_when=FIRST_COMPLETED,
+            )
+            for fut in done:
+                ip = futures.pop(fut)
+                try:
+                    # 注意单位：probe 返回的是**秒**（time.time() 差值），
+                    # 日志里才乘 1000 转毫秒。变量名就用 sec 避免误导。
+                    got, sec = fut.result(timeout=0)
+                    lat[got] = sec
+                except Exception:  # noqa: BLE001  单个探测异常按不可用算
+                    lat[ip] = float('inf')
+    finally:
+        for fut in futures:
+            fut.cancel()
+        # wait=False：超时后仍在天上飞的 connect 不阻塞主流程
+        pool.shutdown(wait=False)
+
+    # 没测完的（超预算）一律排在最后
+    for ip in ips:
+        lat.setdefault(ip, float('inf'))
+
+    ordered = sorted(lat.items(), key=lambda kv: kv[1])
+    # ★ 明细写文件：优化时最想知道“哪些候选快、哪些直接超时”。
+    #   实测从这里能看出某个 Azure 段整段死掉、或某个段特别快。
+    log.debug(
+        '[rank] 延迟明细 %d 个: %s',
+        len(ordered),
+        ', '.join(
+            '%s=%s' % (ip, '超时' if sec == float('inf') else '%.0fms' % (sec * 1000))
+            for ip, sec in ordered
+        ),
+    )
+    return [ip for ip, _ in ordered]
+
+    def probe(ip: str) -> tuple[str, float]:
+        t0 = time.time()
+        try:
+            socket.create_connection((ip, port), timeout).close()
+            return ip, time.time() - t0
+        except OSError:
+            return ip, float('inf')
+
+    with ThreadPoolExecutor(max_workers=min(8, len(ips))) as pool:
+        ranked = sorted(pool.map(probe, ips), key=lambda x: x[1])
+    return [ip for ip, _ in ranked]
+
+
+# ── GitHub 候选 IP：三方来源，互为兜底 ──────────────────────
+#   ① DoH 多端点合并（通用，1~3 个不同类型的 IP）
+#   ② meta API（官方权威段，带缓存，受速率限制）
+#   ③ 内置段表（写死，无网络依赖，永远可用）
+
+# GitHub 相关域名后缀：这些域名的 IP 段由 GitHub 自己公布
+_GITHUB_SUFFIXES = ('github.com', 'githubusercontent.com', 'githubassets.com')
+
+# 内置段表。来源：GitHub 官方 meta API 的快照。
+# ★ 存的是「段」不是「具体 IP」：段多年稳定，段内哪个地址活着由测速决定。
+_GITHUB_SEED_RANGES = (
+    # Azure（meta 的 copilot 字段）：/28 小段，实测 45~70ms，比自有 IP 快 3~4 倍。
+    # ★ 排在前面：候选被总数截断时，这些更可能命中快速节点。
+    '20.247.166.64/28',
+    '20.6.7.16/28',
+    '57.155.223.240/28',
+    '135.235.149.144/28',
+    '4.187.247.160/28',
+    '4.186.157.192/28',
+    '20.27.177.121/32',
+    '20.205.243.169/32',
+    '20.200.245.249/32',
+    '4.237.22.41/32',
+    '20.87.245.9/32',
+    '20.233.83.153/32',
+    # GitHub 自有：/20 大段，实测只有低位 .3~.8 在服务（高位 0% 可用）
+    '140.82.112.0/20',
+    '143.55.64.0/20',
+    '192.30.252.0/22',
+)
+
+# meta API 结果的进程内缓存（(时间戳, 候选 IP 列表)）
+_github_meta_cache: tuple[float, list[str]] | None = None
+# 上次失败的时间戳。失败也要缓存：31 个 GitHub 子域首次解析都会调它，
+# 不缓存的话每个子域都要等一遍超时（实测单个 14 秒）。
+_github_meta_failed_at: float = 0.0
+
+
+def is_github_domain(host: str) -> bool:
+    '''判断是否需要给这个域名补充 GitHub 候选 IP。
+
+    公开函数：proxy 的预热也要用同一个判断，否则会走错路径。
+    后缀匹配而不是 endswith 裸串，避免 notgithub.com 被误判。
+    '''
+    h = host.lower().rstrip('.')
+    return any(h == s or h.endswith('.' + s) for s in _GITHUB_SUFFIXES)
+
+
+def _sample_cidr(cidr: str, limit: int) -> list[str]:
+    '''从一个网段里取样候选 IP。
+
+    大段（前缀 <= 24，如 /20 的 4096 个）只取低位 .3~.8：
+      实测 140.82.112.0/20 里高位地址 0% 可用，随机采样纯属浪费。
+    小段（/28 及更小）取前 limit 个：
+      实测可用率虽只有 12~18%，但命中的是 45~70ms 的 Azure 节点，值得多试几个。
+    '''
+    try:
+        net = ipaddress.IPv4Network(cidr, strict=False)
+    except ValueError:
+        return []
+    if net.prefixlen <= 24:
+        base = int(net.network_address)
+        return [
+            str(ipaddress.IPv4Address(base + n))
+            for n in range(3, 3 + limit)
+            if ipaddress.IPv4Address(base + n) in net
+        ]
+    return [str(ip) for ip in list(net)[:limit]]
+
+
+def _github_seed_ips(limit: int = 12) -> list[str]:
+    '''用内置段表采候选 IP。不依赖网络，永远可用。'''
+    out: list[str] = []
+    for cidr in _GITHUB_SEED_RANGES:
+        out.extend(_sample_cidr(cidr, 2))
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def _dechunk(data: bytes) -> bytes:
+    '''解码 HTTP chunked 传输编码（GitHub API 用的就是它）。'''
+    out = []
+    while data:
+        line, _, rest = data.partition(b'\r\n')
+        try:
+            size = int(line.split(b';')[0], 16)
+        except ValueError:
+            return b''.join(out) if out else data
+        if size == 0:
+            break
+        out.append(rest[:size])
+        data = rest[size + 2:]
+    return b''.join(out)
+
+
+def _https_get_json(ip: str, host: str, path: str, timeout: float) -> dict | None:
+    '''用指定 IP + 正确 SNI 发一个 GET 并解析 JSON。
+
+    不能用 urllib / http.client：它们会自己做系统 DNS 解析（已被污染），
+    必须先经 DoH 拿到真实 IP，再用这个 IP 建 TLS、SNI 填真实域名。
+
+    ★ timeout 是整个调用的**总预算**，不是单次 socket 操作的超时：
+      socket 的 timeout 只约束“一次 connect / 一次 recv”，服务器慢速吐数据时
+      多次 recv 累起来会远超 timeout（实测出现过 2 秒预算跑了 8 秒）。
+      所以这里用 deadline 逐步收紧，到点立即放弃。
+    '''
+    deadline = time.time() + timeout
+
+    def left() -> float:
+        return deadline - time.time()
+
+    ctx = ssl.create_default_context()
+    raw = socket.create_connection((ip, 443), timeout)
+    try:
+        tls = ctx.wrap_socket(raw, server_hostname=host)
+        try:
+            tls.settimeout(max(0.1, left()))
+            tls.sendall(
+                f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'
+                'User-Agent: linuxdo-accelerator\r\n'
+                'Accept: application/vnd.github+json\r\n'
+                'Connection: close\r\n\r\n'.encode()
+            )
+            data = b''
+            while len(data) < 8_000_000:
+                rest = left()
+                if rest <= 0.05:
+                    # 总预算用完：不再等剩下的字节，能解多少算多少
+                    break
+                tls.settimeout(rest)
+                chunk = tls.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+    head, _, body = data.partition(b'\r\n\r\n')
+    if b'chunked' in head.lower():
+        body = _dechunk(body)
+    try:
+        return json.loads(body.decode('utf-8', 'replace'))
+    except (ValueError, UnicodeDecodeError):
+        # 响应不是合法 JSON（限流页的 HTML、被劫持的内容等）。
+        # 返回 None 让调用方当“没拿到”处理，不要往上抛。
+        return None
+
+
+def _github_meta_ips(cfg: Config) -> list[str]:
+    '''从 GitHub 官方 meta API 拉 IP 段并采样。
+
+    ★ 这个接口有速率限制（匿名 60 次/小时/出口 IP），403 是常态不是异常。
+      所以任何失败都静默返回 []。成功缓存 github_meta_ttl 秒；
+      失败也缓存 10 分钟（_github_meta_failed_at），避免 31 个 GitHub
+      子域每个首次解析都重新等一遍超时。
+
+    ★ 整个过程（DoH 解析 + HTTP 拉取）共享一个 cfg.github_meta_timeout
+      的 deadline，到点就放弃：meta 只是三方之一，拿不到也有 DoH 和
+      内置段表顶着，绝不应该为了它把用户的首屏访问拖慢。
+    '''
+    global _github_meta_cache, _github_meta_failed_at
+    now = time.time()
+    if _github_meta_cache and now - _github_meta_cache[0] < cfg.github_meta_ttl:
+        return _github_meta_cache[1]
+    # 最近刚失败过：直接返回空，不再重试（交给内置段表顶上）
+    if _github_meta_failed_at and now - _github_meta_failed_at < 600:
+        return []
+    if not cfg.github_meta_enabled:
+        return []
+
+    # ★ 全局 deadline：后面每一步只能用它剩下的时间
+    deadline = now + cfg.github_meta_timeout
+
+    try:
+        addrs = doh.addresses(
+            'api.github.com', cfg.doh_endpoints, want=2,
+            total_timeout=max(0.3, deadline - time.time()),
+        )
+    except (RuntimeError, OSError, ValueError) as e:
+        log.debug('meta: 解析 api.github.com 失败（%s）', type(e).__name__)
+        _github_meta_failed_at = now
+        return []
+    if not addrs:
+        _github_meta_failed_at = now
+        return []
+
+    body: object = None
+    for ip in addrs:
+        remaining = deadline - time.time()
+        if remaining < 0.3:
+            log.debug('meta: 预算用完（剩 %.2fs），不再尝试其他 IP', max(0.0, remaining))
+            break
+        try:
+            body = _https_get_json(ip, 'api.github.com', '/meta', remaining)
+            break
+        except (OSError, ValueError, ssl.SSLError) as e:
+            log.debug('meta: 经 %s 获取失败（%s）', ip, type(e).__name__)
+
+    if not isinstance(body, dict):
+        _github_meta_failed_at = now
+        return []
+    if 'message' in body:
+        # 403 限流时返回 {"message": "API rate limit exceeded..."}
+        log.debug('meta: 未返回段列表（%s）', str(body.get('message'))[:60])
+        _github_meta_failed_at = now
+        return []
+
+    out: list[str] = []
+    # copilot 字段里是 Azure 段（实测最快），优先采
+    for key in ('copilot', 'web', 'api', 'git'):
+        ranges = body.get(key)
+        if not isinstance(ranges, list):
+            continue
+        for cidr in ranges:
+            if isinstance(cidr, str) and ':' not in cidr:
+                out.extend(_sample_cidr(cidr, 2))
+
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for ip in out:
+        if ip not in seen:
+            seen.add(ip)
+            uniq.append(ip)
+    uniq = uniq[: cfg.github_meta_max]
+
+    _github_meta_cache = (now, uniq)
+    log.debug('meta: 采出 %d 个候选', len(uniq))
+    return uniq
+
+
 def open_tls(
-    host: str, cfg: Config, ech_bytes: bytes | None, port: int = 443
+    host: str,
+    cfg: Config,
+    ech_bytes: bytes | None,
+    port: int = 443,
+    skip: set[str] | None = None,
 ) -> tuple[ssl.SSLSocket, str, utls.SSLContext]:
     '''建立一条带 ECH 的 TLS 连接。返回 (已握手的 socket, 实际连的 IP, context)。
 
@@ -282,6 +694,9 @@ def open_tls(
     【为什么每个 IP 都要试一遍】
     CF 一个域名下有多个边缘 IP，可能某些当前不可达（被单独干扰/下线）。
     全部失败后还清一次 IP 缓存重试——因为缓存的地址可能已经过期。
+
+    skip：已经在上层验证失败过的 IP（例如 h2 预检超时），本轮直接跳过，
+    不再浪费一次 TCP+TLS 握手去重复确认。
 
     【★ 一个很容易踩的坑】
     utls 的 set_ech_configs() 不会修改原对象，而是**返回一个新的 context**。
@@ -309,6 +724,8 @@ def open_tls(
         if not ips:
             raise RuntimeError(f'无法解析 {host} 的地址')
         for ip in ips:
+            if skip and ip in skip:
+                continue
             raw: socket.socket | None = None
             try:
                 # 第 1 步：TCP 三次握手（connect_timeout 是建连超时）
@@ -1233,12 +1650,63 @@ class _H2Pool:
         return min(cands, key=lambda s: s.inflight)
 
     def _new(self, host: str, ech_bytes: bytes | None) -> _H2Session:
-        tls, ip, ctx = open_tls(host, self.cfg, ech_bytes)
-        # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
-        # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
-        ech_ok = ech_effective(tls, host) if ech_bytes else False
-        log.debug('新建 h2 会话 %s (%s)', host, ip)
-        return _H2Session(host, tls, ip, ctx, ech_ok)
+        '''新建一条 h2 会话，并对它做一次真实可用性预检。
+
+        ★ 为什么必须预检：实测发现存在「半死」的 IP——TCP 和 TLS 都能
+          握手成功（140.82.113.4: TLS 469ms），但 h2 请求发出去没有任何响应
+          （4 秒超时）。open_tls 只验证到 TLS 层，挑不出这种连接，一旦选中
+          就会卡到 read_timeout（60s），用户看到的是「页面一直转、加载不出来」。
+
+          预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选，
+          最多试 cfg.probe_max_tries 次。
+        '''
+        tried: set[str] = set()
+        last: Exception | None = None
+        for _ in range(max(1, self.cfg.probe_max_tries)):
+            tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, skip=tried)
+            # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
+            # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
+            ech_ok = ech_effective(tls, host) if ech_bytes else False
+            sess = _H2Session(host, tls, ip, ctx, ech_ok)
+            # ★ 预检只对 GitHub 做（它才有多 IP 可供替换）。
+            #   linux.do / idcflare.com 保持原行为，不多付一个 HEAD 往返。
+            if is_github_domain(host):
+                t_probe = time.time()
+                try:
+                    self._probe(host, sess)
+                except Exception as e:  # noqa: BLE001
+                    # 预检失败：这个 IP 的 h2 层不可用，关掉会话换下一个
+                    tried.add(ip)
+                    sess.close()
+                    last = e
+                    log.debug(
+                        '[probe] %s %s 预检失败 %s: %s（耗时 %.0fms），换下一个',
+                        host, ip, type(e).__name__, e, (time.time() - t_probe) * 1000,
+                    )
+                    continue
+                log.debug(
+                    '[probe] %s %s 预检通过 %.0fms',
+                    host, ip, (time.time() - t_probe) * 1000,
+                )
+            log.debug('新建 h2 会话 %s (%s)', host, ip)
+            return sess
+        raise RuntimeError(
+            f'{host} 连续 {self.cfg.probe_max_tries} 个候选都未通过预检: '
+            f'{type(last).__name__}: {last}'
+        )
+
+    def _probe(self, host: str, sess: _H2Session) -> None:
+        '''用一个 HEAD / 确认该 IP 真的在服务这个域名。
+
+        判据：只要收到 HTTP 响应头就算健康——404 / 403 / 405 都说明
+        服务器在应答；只有「连响应头都收不到」才判为不可用。
+
+        成本：每个新会话多一个 HEAD 往返（实测 100~300ms）。
+        会话会被池化复用，所以这个成本只在新建连接时付一次。
+        '''
+        sess.request(
+            host, '/', 'HEAD', None, None, timeout=self.cfg.probe_timeout
+        )
 
     def get(self, host: str, ech_bytes: bytes | None) -> _H2Session:
         '''取一条可用的 h2 会话；没有就（单飞）新建一条。

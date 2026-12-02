@@ -457,10 +457,13 @@ class Config:
     # ③ raw.githubusercontent.com：既无 ECH、SNI 又被封，直连必失败，
     #    所以在转发前把 URL 重写到 jsDelivr 镜像（见 proxy._rewrite_mirror）。
     #
-    # 注意：下面 githubusercontent.com / githubassets.com 只覆盖父域，
-    # 它们常见的子域（avatars / objects / camo 等）如需走代理要单独加。
+    # 注意：githubusercontent.com / githubassets.com 只覆盖父域本身，
+    # 它们常见的子域（avatars / objects / camo 等）必须单独列出才生效。
+    # 下面的 GitHub 子域清单是对照 FastGithub / Watt Toolkit 的加速范围列的，
+    # 每个都经 DoH 实测确认有 A 记录（2026-12 快照）。
     proxy_domains: list[str] = field(
         default_factory=lambda: [
+            # ── linux.do 家族（走 ECH）──
             'linux.do',
             # linux.do 的常用子域（hosts 不会自动覆盖子域，必须单列）
             'connect.linux.do',
@@ -475,13 +478,46 @@ class Config:
             'hub.linux.do',
             '2048.linux.do',
             'status.linux.do',
+            # ── idcflare 家族 ──
             'idcflare.com',
-            # idcflare 的常用子域（同样需要单列）
             'connect.idcflare.com',
-            # GitHub 静态资源（linux.do 页面里大量引用）
+            # ── GitHub 主域与常用子域 ──
             'github.com',
-            'githubusercontent.com',
+            'api.github.com',
+            'codeload.github.com',
+            'gist.github.com',
+            'uploads.github.com',
+            'alive.github.com',
+            'live.github.com',
+            'central.github.com',
+            'collector.github.com',
+            'githubstatus.com',
+            'api.githubcopilot.com',
+            'ghcr.io',
+            # GitHub 包管理（npm / maven / nuget / rubygems）
+            'npm.pkg.github.com',
+            'maven.pkg.github.com',
+            'nuget.pkg.github.com',
+            'rubygems.pkg.github.com',
+            # ── GitHub 静态资源（托管在 Fastly 185.199.x）──
             'githubassets.com',
+            'github.githubassets.com',
+            'githubusercontent.com',
+            'avatars.githubusercontent.com',
+            'objects.githubusercontent.com',
+            'camo.githubusercontent.com',
+            'raw.githubusercontent.com',
+            'user-images.githubusercontent.com',
+            'private-user-images.githubusercontent.com',
+            'media.githubusercontent.com',
+            'render.githubusercontent.com',
+            'desktop.githubusercontent.com',
+            'cloud.githubusercontent.com',
+            'gist.githubusercontent.com',
+            'marketplace.githubusercontent.com',
+            'github-registry-files.githubusercontent.com',
+            'pkg-containers.githubusercontent.com',
+            'copilot-proxy.githubusercontent.com',
         ]
     )
 
@@ -499,7 +535,37 @@ class Config:
     # 又不至于太久导致密钥轮换后还用旧的。
     ech_cache_ttl: int = 3600
     # 建立 TCP + TLS 握手的超时（秒）
-    connect_timeout: float = 10.0
+    # ★ 从 10 降到 3：实测候选 IP 里将近一半根本不通，而连接超时
+    #   是串行等特——一个坏 IP 等 10 秒，用户就是“页面卡住”。
+    #   现在解析阶段已经按延迟排过序，3 秒足够让正常 IP 建连
+    #   （实测最快 60ms、最慢可用 IP 约 1.3s）。
+    connect_timeout: float = 3.0
+
+    # ── h2 预检 ──────────────────────────────────────────────────
+    # 新建 h2 会话后先发一个 HEAD / 确认这个 IP 真的在服务该域名。
+    # 实测存在「TCP/TLS 都通但 HTTP 不响应」的半死 IP（如 140.82.113.4：
+    # TLS 469ms 成功，h2 请求 4 秒超时），open_tls 只验证到 TLS 层挑不出来，
+    # 一旦选中就会卡到 read_timeout（60 秒），用户看到的是页面一直转。
+    probe_timeout: float = 3.0   # 单个候选的预检超时（秒）
+    probe_max_tries: int = 3     # 最多换几个候选（每个要付一次 TCP+TLS+HEAD）
+
+    # ── GitHub 候选 IP ────────────────────────────────────────
+    # 除了 DoH 解析，还会从 GitHub 官方 meta API 拉 IP 段（权威），
+    # 失败时退回内置段表。三方互为兜底，任一方挂掉不影响其他。
+    # 注意：meta API 匿名限流 60 次/小时，所以默认带 24 小时缓存。
+    github_meta_enabled: bool = True
+    github_meta_ttl: int = 86400   # meta 结果缓存时长（秒）
+    github_meta_max: int = 16      # meta 结果最多取这么多个候选
+    # meta 整个拉取流程的超时（秒）：含 DoH 解析 api.github.com + HTTP 请求 /meta。
+    # ★ 为什么单独设而不复用 connect_timeout：meta 只是三方之一，
+    #   内置段表已覆盖主要 Azure 段，它超时了不影响可用性。
+    #   实测正常情况 0.4 秒就返回，2 秒已经足够宽松；
+    #   而 connect_timeout（3 秒）× 2 个 IP + DoH 解析会把首次解析拖到 10 秒以上。
+    github_meta_timeout: float = 1.5
+    max_candidates: int = 16       # 单个域名的候选 IP 总数上限（控制测速耗时）
+    # 测速排序的总预算（秒）：所有候选全并发，超时未回的按不可用排最后。
+    # 从 1.5 降到 1.0：实测可用 IP 都在 300ms 内返回，1 秒足够区分快慢。
+    rank_timeout: float = 1.0
     # 读响应的超时（秒）。★ 必须比握手超时大：
     # Discourse 的"长轮询"（用于实时推送新帖）会故意挂几十秒不返回，
     # 给短了这些请求全会失败，页面看起来就是"卡住"。

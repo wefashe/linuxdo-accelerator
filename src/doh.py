@@ -40,10 +40,14 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import logging
 import struct
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
 
 # DoH 规定请求/响应都用这个 MIME 类型，表示「内容是二进制 DNS 报文」。
 DNS_MESSAGE = 'application/dns-message'
@@ -441,19 +445,78 @@ def https_record(name: str, endpoints: list[str]) -> HttpsRecord | None:
     return None
 
 
-def addresses(name: str, endpoints: list[str], qtype: int = TYPE_A) -> list[str]:
+def addresses(
+    name: str,
+    endpoints: list[str],
+    qtype: int = TYPE_A,
+    want: int = 3,
+    total_timeout: float = 5.0,
+    multi: bool = False,
+) -> list[str]:
     '''查询域名的 IPv4（A）或 IPv6（AAAA）地址。
 
-    这是用来拿"真实 IP"的——绕过被污染的本地 DNS。
+    ★ multi=False（默认）：只在第一个可用的端点查一次——保持原有行为。
+      用于 linux.do / idcflare.com 这类“目前已经很好”的域名：
+      实测多端点合并会引入国内 DoH 返回的污染 IP（如 104.244.46.5、128.242.245.43），
+      虽然测速能排到最后，但没必要冒这个风险。
+
+    ★ multi=True：并发查所有端点并合并去重。只给 GitHub 用：
+      github.com 的 DNS 只返回 1 条 A 记录，而不同 DoH 服务给的 IP 还不一样
+      （实测 oaifree 给 140.82.x（慢），doh.pub 给 20.x（快））。
+      只问一个端点等于只有 1 个候选，它一旦不通就只能干等连接超时。
+
+    want：拿到这么多个不同 IP 就提前返回（仅 multi=True 有意义）。
 
     只接受长度正确的记录（IPv4 必须 4 字节，IPv6 必须 16 字节），
     长度不对的多半是畸形/伪造数据，直接忽略比硬转更安全。
     '''
-    buf, _ep = query_first(name, endpoints, qtype)
     size = 4 if qtype == TYPE_A else 16
     cls = ipaddress.IPv4Address if qtype == TYPE_A else ipaddress.IPv6Address
-    return [
-        str(cls(rdata[:size]))
-        for rtype, rdata in parse_records(buf)
-        if rtype == qtype and len(rdata) == size
-    ]
+
+    def harvest(buf: bytes) -> list[str]:
+        out = []
+        for rtype, rdata in parse_records(buf):
+            if rtype == qtype and len(rdata) == size:
+                out.append(str(cls(rdata[:size])))
+        return out
+
+    if not multi:
+        # 原行为：第一个成功的端点，不做任何额外查询
+        buf, _ep = query_first(name, endpoints, qtype)
+        return harvest(buf)
+
+    seen: list[str] = []
+    errors: list[str] = []
+    if not endpoints:
+        return seen
+
+    pool = ThreadPoolExecutor(max_workers=min(8, len(endpoints)))
+    futures = {pool.submit(query, ep, name, qtype): ep for ep in endpoints}
+    try:
+        for fut in as_completed(futures, timeout=total_timeout):
+            ep = futures[fut]
+            try:
+                ips = harvest(fut.result())
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+                # 单个端点坏掉不该拖垮整体：记下来继续等其他端点
+                errors.append(f'{ep}: {type(e).__name__}: {e}')
+                continue
+            for ip in ips:
+                if ip not in seen:
+                    seen.append(ip)
+            if len(seen) >= want:
+                break
+    except FutureTimeout:
+        # 总超时到了：已收集到的够用就够用，剩下的不等了
+        log.debug('DoH 多端点查询超时（已有 %d 个候选）', len(seen))
+    finally:
+        for f in futures:
+            f.cancel()
+        # wait=False：不要让已经跑起来的慢查询把调用方卡住
+        pool.shutdown(wait=False)
+
+    if seen:
+        return seen
+    if errors:
+        raise RuntimeError('所有 DoH 端点解析失败 ->\n  ' + '\n  '.join(errors))
+    return []

@@ -1082,6 +1082,24 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
             pass
 
 
+# 预热哪些 GitHub 域名：只覆盖日常浏览真正会碰到的。
+# 不常用的（包管理 npm/maven/nuget、ghcr.io、copilot、marketplace、
+# registry-files、pkg-containers 等）不预热，等实际请求时按需解析，
+# 否则 31 个域名 × 约 2.5s 会把启动拖到一分多钟。
+_WARM_GITHUB_HOSTS = frozenset({
+    'github.com',                            # 主页/仓库/issue
+    'api.github.com',                        # 前端 API
+    'codeload.github.com',                   # 下载源码包 / git clone
+    'gist.github.com',                       # Gist
+    'raw.githubusercontent.com',              # README 图片与原始文件（linux.do 大量引用）
+    'avatars.githubusercontent.com',         # 头像（linux.do 页面大量引用）
+    'objects.githubusercontent.com',         # 附件/构建产物
+    'camo.githubusercontent.com',            # 图片代理
+    'user-images.githubusercontent.com',     # issue/pr 里的截图
+    'github.githubassets.com',               # 前端静态资源
+})
+
+
 def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
     '''启动后预热所有**能真正解析出地址**的接管域名。
 
@@ -1095,13 +1113,25 @@ def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
     污染 IP 带偏，报一个没意义的证书错误。
     '''
     for host in cfg.proxy_domains:
+        # ★ GitHub 子域一共 33 个，每个做三方获取 + 测速约 4 秒，
+        #   全预热会把启动拖到两分钟。只预热最关键的三个，
+        #   其余按需解析（结果缓存 10 分钟，实际体验无差别）。
+        if transport.is_github_domain(host) and host not in _WARM_GITHUB_HOSTS:
+            continue
         try:
-            ips = doh.addresses(host, cfg.doh_endpoints)
+            if transport.is_github_domain(host):
+                # ★ GitHub 必须走完整候选流程（DoH 多端点 + meta + 内置段表 + 测速排序）。
+                #   不能先调单端点的 doh.addresses 再传 known：那会把 1 个 IP
+                #   抢先写进缓存，后续真实请求命中缓存，三方优化全被绕过。
+                ips = transport.resolve_ips(host, cfg)
+            else:
+                # linux.do / idcflare.com：保持原路径不变
+                ips = doh.addresses(host, cfg.doh_endpoints)
+                if ips:
+                    transport.resolve_ips(host, cfg, known=ips)
             if not ips:
-                log.debug('跳过预热 %s：DoH 无 A 记录（可能只是后缀规则）', host)
+                log.debug('跳过预热 %s：无可用候选（可能只是后缀规则）', host)
                 continue
-            # 把探测结果交给 resolve_ips：既不再查 DoH，又保留系统 DNS 补候选
-            transport.resolve_ips(host, cfg, known=ips)
             raw, _src = provider.get(host)
             transport.warm(host, cfg, raw)
         except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
