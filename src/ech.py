@@ -44,8 +44,11 @@ utls/BoringSSL 需要的就是这个原始字节串，不要求我们先解析�
 
 from __future__ import annotations
 
+import logging
 import struct
 from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
 
 # ECH 的版本号。0xFE0D 是当前草案定稿的版本（RFC 9849）。
 # 看到别的版本号说明格式可能不同，我们只认这个。
@@ -215,8 +218,12 @@ def parse_list(raw: bytes) -> list[EchConfig]:
         if version == ECH_VERSION and len(chunk) == ln:
             try:
                 out.append(_parse_contents(version, chunk))
-            except (IndexError, struct.error, ValueError):
-                # 单条损坏 → 跳过，不影响其它
+            except (IndexError, struct.error, ValueError) as e:
+                # 单条损坏 → 跳过，不影响其它。
+                # 但要留一条痕迹：完全静默的话，线上出现反常数据时
+                # 日志里看不出“跳过过一条”，排查会变成猜。
+                log.debug('跳过损坏的 ECHConfig（version=0x%04x %dB）：%s: %s',
+                          version, ln, type(e).__name__, e)
                 continue
     return out
 

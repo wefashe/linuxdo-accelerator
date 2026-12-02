@@ -278,7 +278,8 @@ def install_ca(cert_dir: Path) -> bool:
 
 def uninstall_ca(cert_dir: Path) -> bool:
     '''从系统信任库删除根 CA（需管理员）。没装也算成功。'''
-    cert_path, thumb = _ca_thumbprint(cert_dir)
+    # 只需要指纹（certutil 按指纹删除），路径用不上，用 _ 前缀表明是故意忽略
+    _cert_path, thumb = _ca_thumbprint(cert_dir)
     if not is_ca_trusted(cert_dir):
         log.debug('根 CA 不在信任库中，无需删除')
         return True
