@@ -61,6 +61,7 @@ import socket
 import ssl
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import h2.config
 import h2.connection
@@ -387,6 +388,57 @@ def _rewrite_mirror(
     return mirror, new_path
 
 
+# ECH 与 IP 解析的并行预取池。
+# 两者都必须打 DNS（ECH 查 HTTPS RR、IP 查 A 记录），而原来的顺序是先
+# provider.get 再 transport.request（内部 resolve_ips），等于白等较小那个。
+# 实测 ECH 约 600ms、解析约 272ms。只有首次访问才真的耗时（之后都命中缓存），
+# 而首次恰恰是用户感知最强的那一次。
+_prefetch_pool: ThreadPoolExecutor | None = None
+_prefetch_pool_lock = threading.Lock()
+
+
+def _get_prefetch_pool() -> ThreadPoolExecutor:
+    '''取并行预取的线程池（懒创建 + 双检锁）。'''
+    global _prefetch_pool
+    if _prefetch_pool is None:
+        with _prefetch_pool_lock:
+            if _prefetch_pool is None:
+                _prefetch_pool = ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix='prefetch'
+                )
+    return _prefetch_pool
+
+
+def _prefetch(
+    host: str, cfg: config.Config, provider: config.EchProvider
+) -> tuple[bytes | None, str]:
+    '''并行取 ECH 配置与 IP 候选，返回 (ech_bytes, 来源说明)。
+
+    ★ 解析结果只是「顺手填缓存」：失败时静默，由 transport.request
+      自己报错，不把两件事的错误耦合在一起。
+    '''
+    pool = _get_prefetch_pool()
+    t0 = time.time()
+    f_ech = pool.submit(provider.get, host)
+    f_ips = pool.submit(transport.resolve_ips, host, cfg)
+    ech_bytes, src = f_ech.result()
+    t_ech = (time.time() - t0) * 1000
+    ips_ok = True
+    try:
+        f_ips.result(timeout=8.0)
+    except Exception:  # noqa: BLE001  解析失败交给 transport.request 处理
+        ips_ok = False
+    total = (time.time() - t0) * 1000
+    # ★ 只有真的走了网络（>50ms）才记：命中缓存时两个 task 都是微秒级，
+    #   每条请求都打会把日志文件刷满。
+    if total > 50:
+        log.debug(
+            '[prefetch] %s ECH+解析 并行共 %.0fms（ECH %.0fms，IP 解析 %s）',
+            host, total, t_ech, 'ok' if ips_ok else 'FAILED',
+        )
+    return ech_bytes, src
+
+
 # raw 直连视为「不可用」的跳转状态码。
 # ★ 为什么不能只看「有没有抛异常」：不服务 raw 的 IP（典型是 Azure 段）
 #   会回 301 + 空 body，而 transport 把 3xx 当正常响应返回 —— 不做判定
@@ -472,7 +524,7 @@ def _fetch_via_mirrors(
     for idx in range(tries):
         req_host, req_path = _rewrite_mirror(host, path, cfg, idx)
 
-        ech_bytes, src = provider.get(req_host)
+        ech_bytes, src = _prefetch(req_host, cfg, provider)
         log.debug('→ %s %s Host=%s ECH=%s', method, req_path, req_host, src)
         # 不再单独打“没有 ECH”的提示：上面 → 那行的 ECH 字段已经说明原因，
         # 而它会在每个请求上重复一遍，把日志刷满。
@@ -1219,35 +1271,60 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
 # 其余域名——包括它们的子域（wiki.linux.do / api.github.com /
 # raw.githubusercontent.com ...）——在第一次被访问时按需解析 + 学最优 IP，
 # 之后直接取内存，不再付解析代价。
-_WARM_HOSTS = ('linux.do', 'github.com', 'idcflare.com')
+# ★ 除了三个主域，还要预热「每次开页面必定被请求」的静态资源域。
+#   实测这些域名的首次冷启动要 3~6s（解析 + 选 IP + 握手），
+#   而 github.com 页面一加载就会并发请求它们——不预热就等于把这
+#   3~6s 直接摆在用户首屏上。
+_WARM_HOSTS = (
+    'linux.do',
+    'github.com',
+    'idcflare.com',
+    # 静态资源 / 图片 / API：主页加载时的固定成员
+    'github.githubassets.com',         # JS / CSS
+    'avatars.githubusercontent.com',   # 头像
+    'camo.githubusercontent.com',      # 用户上传的图片
+    'api.github.com',                  # 页面里的 API 调用
+)
+
+# 预热并发上限。不能全放：每个域名内部还会并发探测 5 个候选，
+# 7 × 5 = 35 条 TLS 同时建连容易被对端限流。
+_WARM_CONCURRENCY = 3
 
 
 def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
-    '''启动后预热三个主域名的上游连接。
+    '''启动后在后台预热常驻域名的上游连接。
 
-    为什么只预热这三个：每个域名要付完整的「解析 + 测速 + 预检」代价，
-    全量接管域名（~26 个）都预热会把启动拖到一分多钟；
-    而子域首次访问时按需学习只多一瞬，用户几乎无感。
+    为什么不是全量预热：每个域名要付完整的「解析 + 选 IP + 握手」代价
+    （实测 3~6s），把 49 个域名全预热会把启动拖到几分钟。
+    这里只预热「每次开页面必定被请求」的那几个，其余按需学习。
 
-    本函数自己跑在 serve() 起的线程里，逐个域名串行处理；
-    transport.warm 内部会开线程做握手，所以握手是并发的。
-    为什么不再给每个域名单开线程：DoH 查询本来就按 endpoint 串行
-    （单连接），并发线程并不能提速，只会多几个短命线程。
+    ★ 并发预热（上限见 _WARM_CONCURRENCY）：原来逐个串行，每个域名
+      光「解析 + 取 ECH」就要 ~900ms，7 个域名就是 6s 多——预热窗口
+      里用户已经打开的页面享受不到任何好处。DoH 已改成多连接池
+      （每端点 4 条），并发是有效的。
     '''
+    sem = threading.Semaphore(_WARM_CONCURRENCY)
+
+    def _one(host: str) -> None:
+        with sem:
+            try:
+                # ★ 必须走完整候选流程（GitHub 是三源，其他是 DoH + 测速 + 预检）。
+                #   不能先用单端点查一次再拿它去填缓存：那样后面的真实请求
+                #   会命中这份拿来的缓存，测速排序和预检全被绕过。
+                ips = transport.resolve_ips(host, cfg)
+                if not ips:
+                    log.debug('跳过预热 %s：无可用候选', host)
+                    return
+                raw, _src = provider.get(host)
+                transport.warm(host, cfg, raw)
+            except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
+                # 预热是尽力而为：失败不报 WARNING，实际请求时会再试一次
+                log.debug('预热 %s 失败（将在实际请求时重试）：%s', host, e)
+
     for host in _WARM_HOSTS:
-        try:
-            # ★ 必须走完整候选流程（GitHub 是三源，其他是 DoH + 测速 + 预检）。
-            #   不能先用单端点查一次再拿它去填缓存：那样后面的真实请求
-            #   会命中这份拿来的缓存，测速排序和预检全被绕过。
-            ips = transport.resolve_ips(host, cfg)
-            if not ips:
-                log.debug('跳过预热 %s：无可用候选', host)
-                continue
-            raw, _src = provider.get(host)
-            transport.warm(host, cfg, raw)
-        except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
-            # 预热是尽力而为：失败不报 WARNING，实际请求时会再试一次
-            log.debug('预热 %s 失败（将在实际请求时重试）：%s', host, e)
+        threading.Thread(
+            target=_one, args=(host,), name=f'warm-{host}', daemon=True
+        ).start()
 
 
 def serve(

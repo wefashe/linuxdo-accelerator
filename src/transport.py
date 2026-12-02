@@ -1388,7 +1388,16 @@ class _H2Session:
 
     def _shutdown(self, reason: str) -> None:
         with self._state_lock:
+            was_closed = self._closed
             pending = self._shutdown_locked()
+        if not was_closed:
+            # ★ 连接为什么关，是排查「连接短命 / 频繁重握手」最关键的一条。
+            #   常见 reason：对端关闭 / 收到 GOAWAY / 读写失败 / 协议错误 /
+            #   未预期错误 / 主动关闭。
+            log.debug(
+                '[h2] %s 连接关闭（%s），影响 %d 个进行中的请求',
+                self.host, reason, len(pending),
+            )
         for p in pending:
             p.error = ConnectionError(f'上游连接已断开: {reason}')
             p.headers_ready.set()
@@ -2128,6 +2137,9 @@ class _H2Pool:
         cands = ips[: max(1, self.cfg.probe_top_n)]
         if not cands:
             return None, {}
+        # ★ Fastly-only 域名走轻量路径：候选少且固定，吞吐探测不划算。
+        if _is_fastly_only(host):
+            return self._pick_fastly_only(host, cands, ech_bytes)
         # 排序依据：预估传完 ref_kb 的总耗时 = TTFB + ref_kb/吞吐。
         # 用户感知的是「要多久才能看到内容」，只看吞吐会忽略首字节延迟。
         # ref_kb 按域名类型分档，见 _pick_params 的说明。
@@ -2163,7 +2175,7 @@ class _H2Pool:
 
         found, fails = self._race_candidates(
             host, cands, ech_bytes, measure,
-            tag='pick', first_wins=False, grace=0.6, early_stop=early_stop_ms,
+            tag='pick', first_wins=False, grace=0.4, early_stop=early_stop_ms,
             # ★ 只有「量出吞吐」的结果才算可接受，grace 才从那时开始计时。
             #   raw 例外：它的所有候选根路径都是 301（无正文），若也要求
             #   「量出吞吐」就永远等不到，白等到 hard_cap。对已知无正文的
@@ -2218,6 +2230,51 @@ class _H2Pool:
             gap, len(found) - 1,
         )
         return (kbps_of.get(best[1], 0.0), best[1], best[2]), fails
+
+    def _pick_fastly_only(
+        self, host: str, cands: list[str], ech_bytes: bytes | None
+    ) -> tuple[tuple[float, str, _H2Session] | None, dict[str, int]]:
+        '''Fastly-only 域名的轻量选 IP：按 TCP 延迟序逐个试，只做 HEAD。
+
+        ★ 为什么可以跳过吞吐探测：这类域名的候选只有 4 个 Fastly 边缘
+          （实测固定是 185.199.108-111.133），而跑一轮「5 个候选并发
+          TLS + 64KB 下载」要 2s 以上（日志实测「选 IP」p50 2198ms）。
+          它们之间的吞吐差异远小于这个探测成本。
+        ★ 仍然做 HEAD：open_tls 只验到 TLS 层，存在「握手成功但 HTTP
+          不响应」的半死 IP。HEAD 只要一次往返，比 64KB 便宜得多。
+        ★ 返回 kbps=0：与「兜底路径未测吞吐」的语义一致，_new 会走
+          「仅存活检查」的日志分支。
+        '''
+        fails: dict[str, int] = {}
+        for ip in cands:
+            try:
+                tls, rip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=ip)
+            except Exception as e:  # noqa: BLE001
+                key = f'connect:{type(e).__name__}'
+                fails[key] = fails.get(key, 0) + 1
+                log.debug(
+                    '[pick] %s %s 握手失败（%s），试下一个', host, ip, type(e).__name__
+                )
+                continue
+            sess = _H2Session(host, tls, rip, ctx, False)
+            try:
+                self._probe_head(host, sess)
+            except Exception as e:  # noqa: BLE001
+                key = f'probe:{type(e).__name__}'
+                fails[key] = fails.get(key, 0) + 1
+                log.debug(
+                    '[pick] %s %s HEAD 检查失败（%s），试下一个',
+                    host, ip, type(e).__name__,
+                )
+                sess.close()
+                continue
+            log.debug(
+                '[pick] %s 选定 %s（Fastly-only 轻量路径：'
+                '跳过吞吐探测，仅 HEAD 存活检查）',
+                host, ip,
+            )
+            return (0.0, ip, sess), fails
+        return None, fails
 
     def _fallback_pick(
         self, host: str, ips: list[str], ech_bytes: bytes | None
