@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import urlsplit
 
 import ca
@@ -239,48 +240,133 @@ def cmd_status(a: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
-        prog='LinuxDo加速器',
-        description='LinuxDo 本地加速器（DoH 取 ECH + 本地终结代理）。不带参数运行即开启/关闭。',
+class _CNHelpFormatter(argparse.HelpFormatter):
+    '''把 argparse 的两处英文/冗余输出换成中文/去掉。
+
+    ① `usage: ` 前缀→「用法: 」（argparse 写死的）
+    ② subparsers 的「占位行」：argparse 默认先输出一行只有
+       {a,b,c} 的 metavar，再逐条列出各子命令的说明。
+       那一行不含任何信息（usage 里已经列过），且看着像重复，
+       这里直接跳过，只保留带说明的逐条列表。
+    '''
+
+    def add_usage(self, usage, actions, groups, prefix=None):
+        if prefix is None:
+            prefix = '用法: '
+        super().add_usage(usage, actions, groups, prefix)
+
+    def _format_action(self, action):
+        if isinstance(action, argparse._SubParsersAction):
+            return ''.join(
+                self._format_action(sub) for sub in action._get_subactions()
+            )
+        return super()._format_action(action)
+
+
+class _CNArgumentParser(argparse.ArgumentParser):
+    '''把 argparse 自带的英文错误信息换成中文。
+
+    argparse 只提供 error() 这个钩子，message 已经是拼好的英文串
+    （argparse 库内写死），所以只能用替换表盖掉常见那几种。
+    没匹配上的保留英文——总比报错时报不出来强。
+    '''
+
+    _TRANSLATIONS = (
+        ('invalid choice: ', '不支持的选项: '),
+        ('unrecognized arguments: ', '无法识别的参数: '),
+        ('the following arguments are required: ', '缺少必填参数: '),
+        ('expected one argument', '需要一个参数值'),
+        ('not allowed with argument ', '不能与参数同时使用: '),
+        ('argument ', '参数 '),
+        ('choose from ', '可选: '),
+        ('invalid int value: ', '不是合法整数: '),
+        ('ambiguous option: ', '选项名不完整: '),
+        ('ignored explicit argument', '多余的参数值'),
     )
-    ap.add_argument('-v', '--verbose', action='store_true', help='输出 DEBUG 级日志')
+
+    def error(self, message: str) -> NoReturn:
+        for en, zh in self._TRANSLATIONS:
+            message = message.replace(en, zh)
+        self.print_usage(sys.stderr)
+        self.exit(2, f'{self.prog}: 错误: {message}\n')
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = _CNArgumentParser(
+        prog='LinuxDo加速器',
+        description='LinuxDo 本地加速器。不带参数运行即开启/关闭加速。',
+        # ★ add_help=False + 手动加 -h：argparse 自带的帮助是英文
+        #   （show this help message and exit），与全中文界面不一致。
+        add_help=False,
+        formatter_class=_CNHelpFormatter,
+    )
+    ap.add_argument('-h', '--help', action='help', help='显示本帮助并退出')
+    # 两个 section 标题也是 argparse 硬编码的英文（positional arguments /
+    # options），直接改私有属性——这两个名字从 Python 3.2 至今没变过。
+    ap._positionals.title = '子命令'
+    ap._optionals.title = '选项'
+    ap.add_argument('-v', '--verbose', action='store_true', help='输出详细日志（排错用）')
     # --quiet 是内部参数（提权父进程给子进程传的），用 SUPPRESS 不让它出现在 help 里
     ap.add_argument('--quiet', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--stop', action='store_true', help='停止加速（等同于再次双击）')
-    ap.add_argument('--status', action='store_true', help='用弹窗显示当前状态')
+    ap.add_argument('--status', action='store_true', help='查看当前状态（有控制台就打印，无则弹窗）')
     ap.add_argument('--uninstall', action='store_true', help='一键还原：停代理、撤 hosts、卸载根证书')
-    sub = ap.add_subparsers(dest='cmd')
+    # ★ metavar='子命令'（而不是空串）：空串会把错误信息里
+    #   「argument 子命令: invalid choice」变成「argument : invalid choice」，
+    #   参数名直接丢了。那个占位行由 _CNHelpFormatter._format_action 跳过，
+    #   所以这里填一个可读的名字不会让 help 多出一行。
+    sub = ap.add_subparsers(
+        dest='cmd', metavar='子命令', parser_class=_CNArgumentParser,
+    )
 
-    f = sub.add_parser('fetch', help='直接用 ECH 抓取 URL')
-    f.add_argument('url')
-    f.add_argument('--save')
-    f.add_argument('--preview', type=int, default=1200)
+    def _sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        '''子命令 parser：同样中文化（formatter + 手动 -h + section 标题）。
+
+        子命令的 help 是用户用得最多的地方（`main.py hosts --help`），
+        默认那里全是英文：usage: / positional arguments: / options: /
+        show this help message and exit。
+        '''
+        p = sub.add_parser(
+            name, help=help_text, add_help=False,
+            formatter_class=_CNHelpFormatter,
+        )
+        p.add_argument('-h', '--help', action='help', help='显示本帮助并退出')
+        p._positionals.title = '参数'
+        p._optionals.title = '选项'
+        return p
+
+    f = _sub('fetch', '抓一个 URL 验证链路（不改 hosts / 证书）')
+    f.add_argument('url', help='要抓取的完整 URL（必须 https）')
+    f.add_argument('--save', help='把响应体保存到这个路径')
+    f.add_argument('--preview', type=int, default=1200, help='同时打印前 N 字节（默认 1200）')
     f.set_defaults(func=cmd_fetch)
 
-    r = sub.add_parser('resolve', help='诊断 DoH / HTTPS RR / ECH')
-    r.add_argument('domains', nargs='*')
+    r = _sub('resolve', '诊断域名为什么不通（解析→加密→握手逐层查）')
+    r.add_argument('domains', nargs='*', help='要诊断的域名（默认全部接管域名）')
     r.set_defaults(func=cmd_resolve)
 
-    e = sub.add_parser('ech', help='查看或清空 ECH 缓存')
-    e.add_argument('domains', nargs='*')
-    e.add_argument('--clear', action='store_true')
+    e = _sub('ech', '查看或清空加密配置（ECH）缓存')
+    e.add_argument('domains', nargs='*', help='要查看的域名（默认全部接管域名）')
+    e.add_argument('--clear', action='store_true', help='清空加密配置缓存')
     e.set_defaults(func=cmd_ech)
 
-    c = sub.add_parser('ca', help='生成根 CA')
-    c.add_argument('--install', action='store_true', help='尝试直接导入系统信任库')
+    c = _sub('ca', '生成根证书（浏览器信任它才能走本代理）')
+    c.add_argument('--install', action='store_true', help='尝试直接导入系统信任库（需管理员）')
     c.set_defaults(func=cmd_ca)
 
-    h = sub.add_parser('hosts', help='写入/移除 hosts')
-    h.add_argument('action', choices=['on', 'off', 'show'])
+    h = _sub('hosts', '写入/移除 hosts')
+    h.add_argument(
+        'action', choices=['on', 'off', 'show'],
+        help='on=写入托管、off=移除、show=查看当前写入的记录',
+    )
     h.set_defaults(func=cmd_hosts)
 
-    s = sub.add_parser('start', help='启动本地终结代理')
+    s = _sub('start', '启动代理（不碰 hosts，适合调试）')
     s.add_argument('--host', help='覆盖监听地址（默认取配置）')
     s.add_argument('--port', type=int, help='覆盖监听端口（默认 443）')
     s.set_defaults(func=cmd_start)
 
-    st = sub.add_parser('status', help='查看状态')
+    st = _sub('status', '查看状态')
     st.set_defaults(func=cmd_status)
     return ap
 
