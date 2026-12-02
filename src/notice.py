@@ -280,6 +280,25 @@ def info(text: str, title: str = 'linux.do 加速器') -> None:
         _message_box(text, title, MB_ICONINFORMATION, timeout_ms=3000)
 
 
+def banner(stream) -> None:
+    '''在控制台最前面打一块标题（不带时间戳）。
+
+    不走 logging：控制台 Formatter 会给每行加 'HH:MM:SS  ' 前缀，
+    标题块就不成块了。代价是它不进日志文件。
+
+    分隔线用 ASCII '='：控制台代码页是 GBK(936)，'═' 会显示成乱码。
+    宽度 62，与请求日志行齐平。
+
+    stream 由调用方保证非 None（ensure_console 拿不到控制台时根本不会走到这里）。
+    '''
+    rule = '=' * 62
+    try:
+        stream.write(f'{rule}\nLinuxDo 加速器\n{rule}\n')
+        stream.flush()
+    except (OSError, ValueError) as e:
+        log.debug('banner 写控制台失败: %s', e)
+
+
 def error(text: str, title: str = 'linux.do 加速器') -> None:
     '''错误提示，需用户确认。
 
