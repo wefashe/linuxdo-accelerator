@@ -347,13 +347,18 @@ def _short_error(e: Exception) -> str:
 def _rewrite_mirror(
     host: str, path: str, cfg: config.Config, index: int = 0
 ) -> tuple[str, str]:
-    '''把被封的 raw.githubusercontent.com 改写到 jsDelivr 镜像。
+    '''把 raw.githubusercontent.com 改写到 jsDelivr 镜像。
 
-    【为什么必须特殊处理它】
-    raw.githubusercontent.com 没有 ECH，SNI 又被真封（实测所有 IP 都 RST），
-    没有任何手段可以绕过——不处理的话它就是个必然 502。
+    ★ 这条路径现在是**兜底**，不是唯一手段：_fetch_upstream 会先直连
+      GitHub（私有仓库的带 token 链接只有直连才能验证），直连失败或
+      返回 3xx/5xx 时才落到这里。见 _fetch_upstream 的【转发顺序】。
 
-    【怎么解决】
+    【为什么仍需要它】
+    实测 raw 的 4 个 Fastly IP 里通常只有 1~2 个可达，且吞吐只有
+    约 90KB/s；镜像入口能把这两个指标拉回可用水平（约 443KB/s）。
+    所以直连失败后需要一条更快的退路。
+
+    【怎么重写】
     jsDelivr 代理了 GitHub 仓库文件，路径能互相转换：
       raw:  /<用户>/<仓库>/<分支>/<路径>
       jsD:  /gh/<用户>/<仓库>@<分支>/<路径>
@@ -382,7 +387,74 @@ def _rewrite_mirror(
     return mirror, new_path
 
 
-def _fetch_upstream(
+# raw 直连视为「不可用」的跳转状态码。
+# ★ 为什么不能只看「有没有抛异常」：不服务 raw 的 IP（典型是 Azure 段）
+#   会回 301 + 空 body，而 transport 把 3xx 当正常响应返回 —— 不做判定
+#   就会把一个空 301 交给浏览器。实测 20.6.7.17 就是这个行为。
+_RAW_UNUSABLE_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
+
+def _raw_direct_usable(resp: transport.UpstreamResponse) -> bool:
+    '''raw 直连拿到的响应能不能直接交给浏览器。'''
+    if resp.status in _RAW_UNUSABLE_REDIRECTS:
+        return False   # 该 IP 不服务这个 host，或要求跳转到别处
+    if resp.status >= 500:
+        return False   # 上游临时故障，交给镜像兜底
+    return True        # 2xx / 206 / 304；4xx 是真实语义（token 过期、文件不存在）
+
+
+def _close_body_iter(resp: transport.UpstreamResponse) -> None:
+    '''放弃一条流式响应时，必须显式关掉迭代器。
+
+    否则上游那条流会继续推数据，要等 GC 才被重置（_iter_body 的 finally
+    里有 reset_stream，但它只在 close() 或回收时执行）。
+    '''
+    it = resp.body_iter
+    if it is None:
+        return
+    close = getattr(it, 'close', None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:  # noqa: BLE001  关闭失败不值得打断主流程
+        pass
+
+
+def _fetch_raw_direct(
+    host: str,
+    path: str,
+    cfg: config.Config,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    stream: bool,
+) -> tuple[transport.UpstreamResponse, str, bool]:
+    '''直连 raw.githubusercontent.com（原样请求，不重写路径）。
+
+    ★ 私有仓库的 Raw 链接带 ?token=，只有直连 GitHub 才能验证它。
+    不可用的响应（3xx / 5xx，典型是不服务 raw 的 Azure 段回 301）在这里
+    直接转成异常，让调用方换路，而不是把一个空 301 交给浏览器。
+    '''
+    resp, ip, acc = transport.request(
+        host,
+        path,
+        cfg,
+        None,  # raw 没有 ECH，走明文 SNI
+        method=method,
+        headers=headers,
+        body=body,
+        stream=stream,
+        timeout=cfg.raw_direct_timeout,
+    )
+    if _raw_direct_usable(resp):
+        log.debug('→ %s 直连 %s status=%d ip=%s', method, path, resp.status, ip)
+        return resp, ip, acc
+    _close_body_iter(resp)
+    raise RuntimeError(f'raw 直连返回 {resp.status}（该 IP 不服务 raw）')
+
+
+def _fetch_via_mirrors(
     host: str,
     path: str,
     cfg: config.Config,
@@ -390,17 +462,9 @@ def _fetch_upstream(
     method: str,
     headers: dict[str, str] | None,
     body: bytes | None,
-    stream: bool = False,
+    stream: bool,
 ) -> tuple[transport.UpstreamResponse, str, bool]:
-    '''把请求转发到上游，返回 (响应, IP, ECH 是否生效)。
-
-    h1 和 h2 两条路径都调这一个函数，避免重复代码、也避免两边行为不一致。
-
-    【镜像回退】
-    raw.githubusercontent.com 被重写到 jsDelivr。配置里允许多个镜像，
-    这里会逐个尝试：第一个不行就用第二个，提高可用性。
-    其他域名只请求一次（tries=1）。
-    '''
+    '''经 jsDelivr 镜像转发（非 raw 域名就是不重写的单次请求）。'''
     is_raw = host == 'raw.githubusercontent.com'
     tries = len(cfg.raw_mirrors) if (is_raw and cfg.raw_mirrors) else 1
     last_err: Exception | None = None
@@ -433,6 +497,62 @@ def _fetch_upstream(
     if last_err is None:  # 理论上不会发生（tries >= 1）
         raise RuntimeError(f'{host} 转发失败')
     raise last_err
+
+
+def _fetch_upstream(
+    host: str,
+    path: str,
+    cfg: config.Config,
+    provider: config.EchProvider,
+    method: str,
+    headers: dict[str, str] | None,
+    body: bytes | None,
+    stream: bool = False,
+) -> tuple[transport.UpstreamResponse, str, bool]:
+    '''把请求转发到上游，返回 (响应, IP, ECH 是否生效)。
+
+    h1 和 h2 两条路径都调这一个函数，避免重复代码、也避免两边行为不一致。
+
+    【raw 的三种情况】
+      ① 带 ?token=（私有仓库）→ **只走直连**，不回落镜像：镜像访问不到
+         私有仓库（必然 404），而且会把用户的短期凭据发给第三方。
+      ② raw_direct_first=False（默认）→ 镜像优先，镜像全挂才直连兜底。
+         镜像吞吐实测约 443KB/s，直连只有 ~90KB/s，让公开文件走快路径。
+      ③ raw_direct_first=True → 反过来，直连优先、镜像兜底。
+    其它域名只请求一次（不重写）。
+    '''
+    is_raw = host == 'raw.githubusercontent.com'
+
+    # ── ① 带 token：只能直连，绝不发给镜像 ────────────────
+    if is_raw and 'token=' in path.lower():
+        # 这条日志很有用：用户抱怨「私有仓库文件 404」时，
+        # 先确认它有没有走到这个分支（走到了就说明没被镜像吃掉）。
+        log.debug('raw 带 token（私有仓库链接），只走直连，不回落镜像')
+        return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
+
+    # ── ② 非 raw：单次转发 ───────────────────────────────
+    if not is_raw:
+        return _fetch_via_mirrors(
+            host, path, cfg, provider, method, headers, body, stream
+        )
+
+    # ── ③ raw 且无 token：按配置决定顺序 ──────────────────
+    if cfg.raw_direct_first:
+        try:
+            return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
+        except (RuntimeError, OSError, ssl.SSLError) as e:
+            log.debug('raw 直连失败（%s），回落镜像', type(e).__name__)
+        return _fetch_via_mirrors(
+            host, path, cfg, provider, method, headers, body, stream
+        )
+
+    try:
+        return _fetch_via_mirrors(
+            host, path, cfg, provider, method, headers, body, stream
+        )
+    except (RuntimeError, OSError, ssl.SSLError) as e:
+        log.debug('镜像全部失败（%s），尝试直连兜底', type(e).__name__)
+    return _fetch_raw_direct(host, path, cfg, method, headers, body, stream)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -652,6 +772,9 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             write_queue.put(data)
 
     conn.initiate_connection()
+    # ★ 把接收窗口从默认 64KB 放大（与上游那条连接共用同一份设置）。
+    #   浏览器→代理这一段也是 h2，默认窗口会让上传/请求体被逐窗卡住。
+    transport.apply_h2_windows(conn)
     with state_lock:
         _queue_locked()
 
@@ -699,14 +822,22 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     # 流已被对端关闭/重置，再取窗口会抛错
                     return
                 if window > 0:
-                    chunk = body[pos : pos + min(window, conn.max_outbound_frame_size)]
+                    # ★ 一次把整个可用窗口发完（h2 库会自己按
+                    #   max_outbound_frame_size 切帧），然后只入队一次。
+                    #   原来每轮只发一帧（16KB）、每帧一次入队 + 一次
+                    #   sendall，大响应的系统调用次数被放大了一个量级。
+                    end = min(pos + window, total)
                     try:
-                        conn.send_data(
-                            stream_id, chunk, end_stream=(pos + len(chunk) >= total)
-                        )
+                        while pos < end:
+                            piece = body[pos : pos + conn.max_outbound_frame_size]
+                            conn.send_data(
+                                stream_id,
+                                piece,
+                                end_stream=(pos + len(piece) >= total),
+                            )
+                            pos += len(piece)
                     except h2.exceptions.H2Error:
                         return  # 流已被对端重置，没必要继续
-                    pos += len(chunk)
                     _queue_locked()
                     continue
                 # 窗口用尽：在锁内清标记，然后到锁外去等
@@ -740,15 +871,18 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         except h2.exceptions.H2Error:
                             return sent
                         if window > 0:
-                            piece = chunk[
-                                pos : pos + min(window, conn.max_outbound_frame_size)
-                            ]
+                            # 同 _send_body：整窗一次发完，只入队一次
+                            end = min(pos + window, len(chunk))
                             try:
-                                conn.send_data(stream_id, piece, end_stream=False)
+                                while pos < end:
+                                    piece = chunk[
+                                        pos : pos + conn.max_outbound_frame_size
+                                    ]
+                                    conn.send_data(stream_id, piece, end_stream=False)
+                                    pos += len(piece)
+                                    sent += len(piece)
                             except h2.exceptions.H2Error:
                                 return sent
-                            pos += len(piece)
-                            sent += len(piece)
                             _queue_locked()
                             continue
                         window_event.clear()

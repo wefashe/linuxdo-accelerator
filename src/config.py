@@ -32,7 +32,6 @@ Cloudflare 全球边缘共用同一组 ECH 密钥。实测 linux.do 和 jsdelivr
 
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import queue
@@ -509,11 +508,26 @@ class Config:
     ech_fallback_domain: str = 'jsdelivr.com'
 
     # ── 镜像重写 ──────────────────────────────────────────
-    # raw.githubusercontent.com 是个例外：它没有 ECH，SNI 又被真封（所有 IP 都 RST），
-    # 没有任何绕过手段。但 jsDelivr 提供同样的仓库文件，且能直连：
+    # raw 托管在 Fastly（185.199.108.0/22），没有 ECH。早先这里的注释写的是
+    # 「SNI 被真封、所有 IP 都 RST」，但实测已不成立：明文 SNI 能握手、
+    # 也能拿到 200。真正的问题是质量——4 个 IP 里通常只有 1~2 个可达，
+    # 且吞吐只有约 90KB/s（镜像约 443KB/s）。
+    #
+    # ★ 默认 False = 镜像优先、直连兜底：
+    #   镜像吞吐约 443KB/s（实测），直连只有 ~90KB/s，而且 raw 的 4 个
+    #   Fastly IP 里通常只有 1~2 个可达。所以公开文件走镜像快路径，
+    #   镜像全挂时才付直连的代价。
+    # ★ True = 直连优先、镜像兜底。适合「更信任直连」或镜像经常挂的场景。
+    # ★ 带 ?token= 的私有仓库链接不受这个开关影响：它**只能**走直连
+    #   （镜像访问不到私有仓库，而且会把短期凭据发给第三方）。
+    raw_direct_first: bool = False
+    # 单次直连的超时（秒）。直连常遇到半死的 Fastly IP，用 read_timeout
+    # （60s）会让用户干等到超时才回落镜像；到点就换路。
+    raw_direct_timeout: float = 15.0
+
+    # 直连失败后的镜像兜底。按顺序尝试，前面的不行就用后面的。
     #   raw:  /用户/仓库/分支/路径
     #   jsD:  /gh/用户/仓库@分支/路径
-    # 所以代理层把它重写过去。按顺序尝试，前面的不行就用后面的。
     # 实测三个入口均可用；testingcf 是 jsDelivr 专门给国内用户的 CF 入口。
     raw_mirrors: list[str] = field(
         default_factory=lambda: [
@@ -767,6 +781,19 @@ def load_config() -> Config:
     return Config()
 
 
+# 每个域名一把「取 ECH 配置」的锁：同域名的并发首访问只查一次 DoH。
+# ★ 与 transport 的 IP 解析单飞同款：一个页面开 6 条 h2 流打同一个新域名时，
+#   不加锁会各自去问一次 DoH（每次最坏 6 秒），而且会一起撞在 DoH 那把
+#   串行锁上排队。
+_ech_locks: dict[str, threading.Lock] = {}
+_ech_locks_guard = threading.Lock()
+
+
+def _ech_lock(host: str) -> threading.Lock:
+    with _ech_locks_guard:
+        return _ech_locks.setdefault(host, threading.Lock())
+
+
 class EchProvider:
     '''负责拿到某个域名的 ECH 配置，并处理缓存与各种回退。
 
@@ -792,7 +819,7 @@ class EchProvider:
         # ★ 缓存只在内存，不再落盘：进程退出即失效。
         #   理由同上（不生成额外文件）。代价是每次启动要重新查一次 ECH，
         #   但常驻代理只在启动时付一次（约 0.2~0.7 秒/域名），可接受。
-        #   内存里的结构：{域名: {ech: base64字符串, expires: 时间戳, ...}}
+        #   内存里的结构：{域名: {ech: bytes, expires: 时间戳, ...}}
         self._cache: dict[str, dict] = {}
 
     def _cached(self, host: str) -> bytes | None:
@@ -813,14 +840,14 @@ class EchProvider:
         if item.get('negative'):
             log.debug('ECH 否定缓存命中 %s（确认无 ECH）', host)
             return b''
-        try:
-            # 缓存里存的是 base64 文本，解码回原始字节
-            raw = base64.b64decode(item['ech'])
+        # 缓存里直接就是 bytes（不再经过 base64：那层只是为了沿用旧磁盘
+        # 格式，留着等于每个请求命中时都白解码一次）。
+        raw = item.get('ech')
+        if isinstance(raw, bytes):
             log.debug('ECH 缓存命中 %s', host)
             return raw
-        except (KeyError, TypeError, ValueError):
-            # 缓存内容坏了 → 当作没有，重新去查
-            return None
+        # 缓存内容坏了 → 当作没有，重新去查
+        return None
 
     def _store_negative(self, host: str) -> None:
         '''缓存「该域名确实没有 ECH」这个否定结果。
@@ -843,11 +870,11 @@ class EchProvider:
     def _store(self, host: str, raw: bytes) -> None:
         '''把 ECH 配置写入内存缓存。
 
-        为什么要 base64？因为 ECH 是二进制，缓存条目沿用
-        与旧磁盘格式一致的文本表示，方便日志里打印与人工排查。
+        直接存 bytes。缓存已经不落盘，之前那层 base64 只是为了沿用旧的
+        磁盘格式；留着它等于让每个请求命中时都白解码一次。
         '''
         self._cache[host] = {
-            'ech': base64.b64encode(raw).decode(),
+            'ech': raw,
             'expires': time.time() + self.cfg.ech_cache_ttl,
             'fetched_at': int(time.time()),  # 记录抓取时间，便于人工排查（float→int 不会抛错）
         }
@@ -864,11 +891,29 @@ class EchProvider:
         if use_cache:
             hit = self._cached(host)
             if hit is not None:
-                if not hit:
-                    # b'' = 缓存了「确认无 ECH」的否定结果
-                    return None, f'{host}(缓存:无 ECH)'
-                return hit, f'{host}(缓存)'
+                return self._hit_result(host, hit)
+            # ★ 单飞：同域名的并发首访问只让一个线程去查 DoH，其余等它的
+            #   结果（等锁后先重查缓存）。不加锁时一个页面开 6 条 h2 流会
+            #   各自去问一次，而且会一起撞在 DoH 那把串行锁上排队。
+            with _ech_lock(host):
+                hit = self._cached(host)
+                if hit is not None:
+                    return self._hit_result(host, hit)
+                return self._fetch(host)
 
+        # 强制刷新：调用方明确要最新值，不占单飞锁
+        return self._fetch(host)
+
+    @staticmethod
+    def _hit_result(host: str, hit: bytes) -> tuple[bytes | None, str]:
+        '''把缓存命中值翻译成 (配置, 来源说明)。'''
+        if not hit:
+            # b'' = 缓存了「确认无 ECH」的否定结果
+            return None, f'{host}(缓存:无 ECH)'
+        return hit, f'{host}(缓存)'
+
+    def _fetch(self, host: str) -> tuple[bytes | None, str]:
+        '''真正去问 DoH：第 ②~④ 级回退链。'''
         # ── 第 ② 级：直接问目标域名 ────────────────────────────
         # 注意 try/except/else 这个组合：
         #   try 正常走完（没抛异常）→ 执行 else
@@ -915,11 +960,10 @@ class EchProvider:
         # 风险：如果 CF 已经轮换密钥，旧配置可能被拒（握手失败），
         #       但那只影响"这次连不上"，不会造成更坏的后果。
         stale = self._cache.get(host)
-        if stale:
-            try:
-                return base64.b64decode(stale['ech']), f'{host}(过期缓存兜底)'
-            except (KeyError, TypeError, ValueError):
-                pass
+        if isinstance(stale, dict):
+            raw = stale.get('ech')
+            if isinstance(raw, bytes):
+                return raw, f'{host}(过期缓存兜底)'
 
         return None, detail
 

@@ -41,6 +41,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import logging
+import queue
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -319,46 +320,70 @@ def parse_https(rdata: bytes) -> HttpsRecord:
 #   - requests 默认不复用连接（要再用 Session），还会多一层依赖。
 # 安全提醒：http.client.HTTPSConnection 从 Python 3.4.3 起**默认校验**
 # 服务器证书，这里没有、也不应该传任何“关掉校验”的参数。
-_conns: dict[str, http.client.HTTPSConnection] = {}
-_conn_locks: dict[str, threading.Lock] = {}
-_conns_lock = threading.Lock()
+_CONNS_PER_ENDPOINT = 4
+_conn_pools: dict[str, queue.Queue] = {}
+_conn_pools_lock = threading.Lock()
 
 
-def _endpoint_lock(endpoint: str) -> threading.Lock:
-    '''取某个端点的串行锁（不存在就创建）。'''
-    # setdefault 必须在 _conns_lock 里做：否则两个线程可能各自新建一把锁，
-    # 结果同一个端点被两个锁分别保护，等于没锁。
-    with _conns_lock:
-        return _conn_locks.setdefault(endpoint, threading.Lock())
+def _endpoint_pool(endpoint: str) -> queue.Queue:
+    '''取某个端点的空闲连接队列（不存在就创建）。'''
+    with _conn_pools_lock:
+        pool = _conn_pools.get(endpoint)
+        if pool is None:
+            pool = queue.Queue()
+            _conn_pools[endpoint] = pool
+        return pool
 
 
 def _get_conn(endpoint: str) -> http.client.HTTPSConnection:
-    '''取（必要时新建）某个端点的长连接。
+    '''取一条该端点的连接：池里有空闲的就复用，否则新建。
 
     延迟到第一次用时才建：导入模块时不该开网络连接。
     '''
-    with _conns_lock:
-        conn = _conns.get(endpoint)
-        if conn is None:
-            parts = urlsplit(endpoint)
-            host = parts.hostname
-            if not host:
-                # 配置写错（少了 host）时立即报错，不要等到握手才炸
-                raise ValueError(f'非法的 DoH 端点: {endpoint!r}')
-            conn = http.client.HTTPSConnection(
-                host, parts.port or 443, timeout=TIMEOUT
-            )
-            _conns[endpoint] = conn
-        return conn
+    pool = _endpoint_pool(endpoint)
+    try:
+        return pool.get_nowait()
+    except queue.Empty:
+        pass
+    parts = urlsplit(endpoint)
+    host = parts.hostname
+    if not host:
+        # 配置写错（少了 host）时立即报错，不要等到握手才炸
+        raise ValueError(f'非法的 DoH 端点: {endpoint!r}')
+    return http.client.HTTPSConnection(host, parts.port or 443, timeout=TIMEOUT)
 
 
-def _drop_conn(endpoint: str) -> None:
-    '''丢弃某个端点的连接（出错后调用，下次会重连）。'''
-    with _conns_lock:
-        conn = _conns.pop(endpoint, None)
+def _put_conn(endpoint: str, conn: http.client.HTTPSConnection) -> None:
+    '''归还一条健康连接；超过每端点上限就直接关掉，避免无限堆积。'''
+    pool = _endpoint_pool(endpoint)
+    if pool.qsize() >= _CONNS_PER_ENDPOINT:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return
+    pool.put(conn)
+
+
+def _drop_conn(endpoint: str, conn: http.client.HTTPSConnection | None = None) -> None:
+    '''丢弃连接（出错后调用，下次会重连）。
+
+    传 conn 时只丢这一条；不传时清空整个端点池。
+    '''
     if conn is not None:
         try:
             conn.close()
+        except OSError:
+            pass
+        return
+    pool = _endpoint_pool(endpoint)
+    while True:
+        try:
+            stale = pool.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            stale.close()
         except OSError:
             pass
 
@@ -399,18 +424,22 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
     body = build_query(name, qtype)
     last: Exception | None = None
     for _ in range(2):
+        conn = _get_conn(endpoint)
         try:
-            with _endpoint_lock(endpoint):
-                return _post_once(_get_conn(endpoint), endpoint, body)
+            data = _post_once(conn, endpoint, body)
         except TimeoutError:
             # ★ 超时说明端点本身不可用（限流/掉线），重试只会再等一个
             #   TIMEOUT，把用户等待翻倍。直接失败，交给上层回退。
-            _drop_conn(endpoint)
+            _drop_conn(endpoint, conn)
             raise
         except (http.client.HTTPException, OSError) as e:
             # 连接类错误（空闲连接被服务端关掉等）：丢弃后重试一次
             last = e
-            _drop_conn(endpoint)
+            _drop_conn(endpoint, conn)
+            continue
+        # 成功：连接健康，归还池里供后续查询复用
+        _put_conn(endpoint, conn)
+        return data
     if last is not None:
         raise last
     raise RuntimeError('DoH 查询失败')

@@ -85,6 +85,7 @@ import h2.config
 import h2.connection
 import h2.events
 import h2.exceptions
+import h2.settings
 import utls
 
 import doh
@@ -162,6 +163,28 @@ def _ip_lock(host: str) -> threading.Lock:
 # 单个响应体的上限。上游已被证书校验，这里防的是异常/恶意的超大响应
 # 把进程内存吃光（响应体是完整读进内存后再转发的）。
 MAX_RESPONSE_BODY = 64 * 1024 * 1024
+
+# h2 接收窗口。默认只有 65535 字节，而吞吐上限 ≈ 窗口 / RTT：
+#   200ms 往返下就是 ~320KB/s——足以把「窗口太小」误判成「线路太慢」。
+# 1MB 在同样 RTT 下给到 ~5MB/s，是实测最快线路（1430KB/s）的三倍余量，
+# 同时把「已收但未确认」的缓存量压在每流 1MB——这是流式背压能成立的前提。
+H2_STREAM_WINDOW = 1 << 20
+# 整条连接的窗口。64 条流并发时，连接级窗口太小会让各流互相堵死。
+H2_CONN_WINDOW = 1 << 24
+# h2 未显式设置时的连接级默认窗口，放大时要减掉它算增量。
+H2_DEFAULT_CONN_WINDOW = 65535
+
+
+def apply_h2_windows(conn: h2.connection.H2Connection) -> None:
+    '''把 h2 的接收窗口从默认 64KB 放大（两个连接方向共用这一份）。
+
+    必须在 initiate_connection() 之后、第一次 data_to_send() 之前调用，
+    这样新的 SETTINGS 才能和连接前言一起发出去。
+    '''
+    conn.update_settings({
+        h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: H2_STREAM_WINDOW,
+    })
+    conn.increment_flow_control_window(H2_CONN_WINDOW - H2_DEFAULT_CONN_WINDOW)
 
 
 @dataclass
@@ -297,7 +320,7 @@ def _resolve_ips_fresh(
     # 是否 GitHub 域名：决定要不要上 meta / 内置段表这两个额外候选源。
     # ★ linux.do / idcflare.com 走原路径，只查 DoH（不排序也不预检？
     #   不——排序和预检现在对所有域名做，见下方）
-    if is_github_domain(host):
+    if is_github_domain(host) and host.lower() not in _FASTLY_ONLY_HOSTS:
         # ★ 三方并行取候选，没有先后优先级：
         #   ① DoH 多端点  ② meta API  ③ 内置段表
         #   并行的好处：meta 可能因限流/网络受没几秒，不应该拖住其他两方。
@@ -352,6 +375,13 @@ def _resolve_ips_fresh(
                 len(ips),
             )
     else:
+        # ★ raw 与普通域名都走这里：只问 DoH。
+        #   raw 在 Fastly 段，meta / 内置段表给的是 GitHub 自有段与 Azure 段，
+        #   那些 IP 对 raw 一律回 301 空响应（实测 20.6.7.17）。
+        if host.lower() in _FASTLY_ONLY_HOSTS:
+            log.debug(
+                '[resolve] %s 是 Fastly 域名，只用 DoH 取候选（跳过 meta/段表）', host
+            )
         try:
             _add(doh.addresses(host, cfg.endpoints_for(host)))
         except (RuntimeError, OSError, ValueError) as e:
@@ -467,27 +497,18 @@ def _rank_ips(ips: list[str], port: int = 443, timeout: float = 1.5) -> list[str
     ordered = sorted(lat.items(), key=lambda kv: kv[1])
     # ★ 明细写文件：优化时最想知道“哪些候选快、哪些直接超时”。
     #   实测从这里能看出某个 Azure 段整段死掉、或某个段特别快。
-    log.debug(
-        '[rank] 延迟明细 %d 个: %s',
-        len(ordered),
-        ', '.join(
-            '%s=%s' % (ip, '超时' if sec == float('inf') else '%.0fms' % (sec * 1000))
-            for ip, sec in ordered
-        ),
-    )
+    # ★ 明细串是实参，log.debug 关着也会白拼一遍（10~30 个 IP 的 join +
+    #   格式化），所以先问级别再拼。文中同类写法均同此理。
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            '[rank] 延迟明细 %d 个: %s',
+            len(ordered),
+            ', '.join(
+                '%s=%s' % (ip, '超时' if sec == float('inf') else '%.0fms' % (sec * 1000))
+                for ip, sec in ordered
+            ),
+        )
     return [ip for ip, _ in ordered]
-
-    def probe(ip: str) -> tuple[str, float]:
-        t0 = time.time()
-        try:
-            socket.create_connection((ip, port), timeout).close()
-            return ip, time.time() - t0
-        except OSError:
-            return ip, float('inf')
-
-    with ThreadPoolExecutor(max_workers=min(8, len(ips))) as pool:
-        ranked = sorted(pool.map(probe, ips), key=lambda x: x[1])
-    return [ip for ip, _ in ranked]
 
 
 # ── GitHub 候选 IP：三方来源，互为兜底 ──────────────────────
@@ -546,6 +567,14 @@ def is_github_domain(host: str) -> bool:
     必须用同一套判定，否则两边不一致会出现“假 GitHub 域名”。
     '''
     return is_github_host(host)
+
+
+# 托管在 Fastly、不属于 GitHub 自有段的域名。
+# ★ 这些域名不能用 meta API / 内置段表取候选：那两个来源只覆盖
+#   140.82.x 与 Azure 段，拿到不服务该 host 的 IP 会返回 301 空响应，
+#   而 _probe 又把 3xx 当健康，于是错误 IP 会被写进学习记录。
+#   实测：raw 走三源时选中 20.6.7.17，拿到 301 + 0 字节。
+_FASTLY_ONLY_HOSTS = frozenset({'raw.githubusercontent.com'})
 
 
 def _sample_cidr(cidr: str, limit: int) -> list[str]:
@@ -774,11 +803,11 @@ def open_tls(
     不报错，只是握手时仅发一个 GREASE 占位，外层 SNI 仍然是 linux.do，
     结果直接被墙 RST。这个坑排查起来非常痛苦，一定记住要接住返回值。
     '''
-    ctx = _base_context(cfg)
     if ech_bytes:
         # 必须用返回值！见上面 docstring 的说明
-        ctx = ctx.set_ech_configs(ech_bytes)
+        ctx = _base_context(cfg).set_ech_configs(ech_bytes)
     else:
+        ctx = _base_context(cfg)
         # 没拿到 ECH 配置时仍然继续握手（明文 SNI）。
         # 对 GitHub 这类「只被 DNS 污染、SNI 没被封」的站点，这样就能通；
         # 对 linux.do 会被 RST——那就报错，由上层提示用户。
@@ -1108,6 +1137,7 @@ class _Pending:
         'ended',
         'stream',
         'error',
+        'ack_pending',
     )
 
     def __init__(self, stream: bool = False) -> None:
@@ -1121,8 +1151,12 @@ class _Pending:
         # 而不是等到整个 body 收完（那等于没做流式）。
         self.headers_ready = threading.Event()
         # 流式：读线程每收到一块就 put，消费者逐块 get。
-        # 无界队列 + 立即 ack —— 这一轮先换 TTFB，内存峰值不变。
+        # ★ 队列本身可以无界，因为背压靠「取走才 ack」实现：未确认的数据受
+        #   h2 接收窗口（H2_STREAM_WINDOW）约束，上游最多只能再推一窗，
+        #   不会因为队列无界就把进程内存吃满。
         self.queue: queue.Queue = queue.Queue()
+        # 已收到但尚未 ack 给上游的字节数（流式背压的记账位）。
+        self.ack_pending = 0
         self.ended = False
         self.stream = stream
         self.error: Exception | None = None
@@ -1249,6 +1283,10 @@ class _H2Session:
 
         # 发客户端连接前言（h2 规定第一步要先发一个 SETTINGS 帧）
         self.conn.initiate_connection()
+        # ★ 把接收窗口从默认 64KB 放大（见 H2_STREAM_WINDOW 的说明）。
+        #   位置必须在 initiate 之后、data_to_send 之前，新的 SETTINGS
+        #   才能跟连接前言一起发出去。
+        apply_h2_windows(self.conn)
         self._send(self.conn.data_to_send())
 
         # 启动唯一的读线程。daemon=True：主程序退出时不用专门去等它。
@@ -1363,15 +1401,22 @@ class _H2Session:
                         self.conn.reset_stream(ev.stream_id)
                     except h2.exceptions.H2Error:
                         pass
+                    self._acknowledge(ev.flow_controlled_length, ev.stream_id)
+                elif p.stream:
+                    # ★ 背压：这里**不** ack，窗口等消费端真正取走这块数据
+                    #   后才由 _iter_body → _ack_data 补还。
+                    #   原来的「收到即 ack」会让上游按自己的节奏把整份响应灌进
+                    #   队列，慢客户端 + 大文件时内存直接失控。
+                    p.queue.put(ev.data)
+                    p.ack_pending += ev.flow_controlled_length
                 else:
-                    if p.stream:
-                        p.queue.put(ev.data)
-                    else:
-                        p.body_parts.append(ev.data)
-            try:
-                self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-            except h2.exceptions.H2Error:
-                pass
+                    # 非流式：本来就要收齐才返回，按旧行为立即归还窗口。
+                    p.body_parts.append(ev.data)
+                    self._acknowledge(ev.flow_controlled_length, ev.stream_id)
+            else:
+                # 没有等待者（已超时 / 已撤销 / 已超上限）：窗口仍然要还，
+                # 否则同一连接上其余请求会因为没窗口而卡死。
+                self._acknowledge(ev.flow_controlled_length, ev.stream_id)
         elif isinstance(ev, h2.events.StreamEnded):
             if p is not None:
                 self._pending.pop(ev.stream_id, None)
@@ -1392,6 +1437,42 @@ class _H2Session:
         elif isinstance(ev, h2.events.WindowUpdated):
             # 发送窗口变大：唤醒可能在等窗口的 _send_body
             self._window_event.set()
+
+    def _acknowledge(self, n: int, sid: int) -> None:
+        '''把 n 字节接收窗口还给上游（调用时须持 _state_lock）。'''
+        if n <= 0:
+            return
+        try:
+            self.conn.acknowledge_received_data(n, sid)
+        except h2.exceptions.H2Error:
+            pass
+
+    def _ack_data(self, pending: _Pending, sid: int, n: int) -> None:
+        '''消费端取走数据后，把对应窗口还给上游（流式背压的释放端）。
+
+        调用方是消费线程（proxy 的转发 worker），不持有 _state_lock，
+        所以这里自己取锁。与 _send_body 一样：锁内只改 h2 状态并取出待发
+        字节，真正的 socket 写在锁外，避免锁序反转。
+        '''
+        if n <= 0:
+            return
+        with self._state_lock:
+            if self._closed:
+                return
+            # 按 flow_controlled_length 记账：上游给帧加 padding 时
+            # min() 保证不会 ack 超出实际收到的量。
+            n = min(n, pending.ack_pending)
+            if n <= 0:
+                return
+            # 残余差额（padding 之类）攒到很小就一并还掉，
+            # 否则它会让窗口单调变小，长流最终自己把自己卡死。
+            if pending.ack_pending - n < 1024:
+                n = pending.ack_pending
+            pending.ack_pending -= n
+            self._acknowledge(n, sid)
+            out = self.conn.data_to_send()
+        if out:
+            self._send(out)
 
     def _read_loop(self) -> None:
         reason = '未知原因'
@@ -1680,6 +1761,10 @@ class _H2Session:
                     raise item
                 sent += len(item)
                 yield item
+                # ★ 背压释放端：这块数据已经被消费方拿走，把窗口还给上游。
+                #   放在 yield 之后，保证「尚未被取走的数据」不会提前换回窗口。
+                #   消费方 break / 提前退出时这里不执行，随后由 finally 重置流。
+                self._ack_data(pending, sid, len(item))
         except Exception as e:
             # 正文传输报错：只要不是「空闲超时」，就是真故障，反馈到学习层。
             # ★ 为什么排除 TimeoutError：那是本函数自己抛的空闲超时，
@@ -1710,6 +1795,57 @@ class _H2Session:
                         self.conn.reset_stream(sid)
                     except h2.exceptions.H2Error:
                         pass
+
+
+# 「探测请求没有正文」时假定吞吐的下限（KB/s）。
+# 见 _pick_fastest.measure 里为什么需要它。
+_ASSUMED_MIN_KBPS = 50.0
+
+# 估算「一次访问要多久」时用的参考传输量（KB）。
+# ★ 数据来源：从真实运行日志统计各 host 的线上传输字节（gzip 后）：
+#     github.com        p50 49KB  p90 50KB  max 140KB
+#     linux.do          p50  6KB  p90 80KB  max  85KB
+#     idcflare.com      p50 57KB  p90 58KB
+#     githubassets.com  p50  9KB  p90 54KB  max 2MB
+#   页面型几乎都在 60KB 以内。原来写死 300KB，等于把吞吐的权重放大约 5 倍，
+#   会让「RTT 差但带宽好」的 IP 压过「RTT 好、带宽也够用」的 IP——
+#   而首屏体验恰恰是 RTT 主导的。
+# ★ 文件型（raw / objects / codeload 等）单个文件常是几百 KB 到几 MB，
+#   吞吐才是主导，所以给一个大得多的参考值。
+_PAGE_REF_KB = 60.0
+_FILE_REF_KB = 500.0
+
+# 以「下载单个文件」为主的域名：选 IP 时吞吐权重要高。
+_FILE_LIKE_HOSTS = frozenset({
+    'raw.githubusercontent.com',
+    'objects.githubusercontent.com',
+    'media.githubusercontent.com',
+    'codeload.github.com',
+    'gist.githubusercontent.com',
+    'github-registry-files.githubusercontent.com',
+    'pkg-containers.githubusercontent.com',
+})
+
+
+def _pick_params(host: str) -> tuple[float, float]:
+    '''返回 (参考传输量 KB, early_stop 毫秒)。
+
+    early_stop 必须跟着 ref_kb 一起调：估算是「TTFB + ref_kb/吞吐」，
+    参考量降到 60KB 后典型分数会从 ~800ms 掉到 ~300ms，若继续用 900ms
+    作阈值，几乎所有候选都会被判「已经够快」，等于取消并发择优。
+    '''
+    if host.lower() in _FILE_LIKE_HOSTS:
+        return _FILE_REF_KB, 1000.0
+    return _PAGE_REF_KB, 300.0
+
+
+def _all_connect_failed(fails: dict[str, int]) -> bool:
+    '''候选是否全部卡在「连不上」这一层（TCP / TLS），没有一个能连上。
+
+    用来判断 HEAD 兜底还有没有意义：兜底同样要建连，连不上就是连不上，
+    再跑一轮只会白等一个 hard_cap（实测 4s）。
+    '''
+    return bool(fails) and all(k.startswith('connect:') for k in fails)
 
 
 class _H2Pool:
@@ -1803,8 +1939,12 @@ class _H2Pool:
         first_wins: bool,
         grace: float = 0.0,
         early_stop: float | None = None,
-    ) -> list[tuple[float, str, _H2Session]]:
-        '''并发探测一组候选，返回 (score, ip, 会话) 列表；score 越小越好。
+        usable=None,
+    ) -> tuple[list[tuple[float, str, _H2Session]], dict[str, int]]:
+        '''并发探测一组候选，返回 ((score, ip, 会话) 列表, 失败原因统计)。
+
+        score 越小越好。失败统计的 key 带阶段前缀（connect: / probe:），
+        供调用方判断「是连不上还是服务不健康」。
 
         ★ 这是 _pick_fastest / _fallback_pick 的**共同骨架**：两者只差
           「探测什么」和「何时停」，线程池 / 锁 / 快照 / 清理完全一样。
@@ -1815,8 +1955,14 @@ class _H2Pool:
           measure      探测函数 (host, sess) -> score；抛异常视为不可用
           tag          日志前缀，如 'pick' / 'fallback'
           first_wins   第一个成功就停（兜底场景：能打开比最优重要）
-          grace        拿到第一个结果后再多等这么久，看有无更好的
+          grace        拿到第一个「可接受」结果后再多等这么久，看有无更好的
           early_stop   score 达到该值就停（已经够快，不必等剩下的）
+          usable       (score, ip) -> bool，判断结果是否「可接受」。传入时
+                       grace 只在出现可接受结果后才开始计时：
+                       ★ 301 + 空 body 的 IP 完成得极快（不传数据），若按
+                         「任意结果」计时，grace 窗口会被它占掉，真正能传
+                         数据的候选还没测完就被切断——实测就是因此把
+                         518KB/s 的 IP 输给了 146ms 的 301。
         '''
         results: list[tuple[float, str, _H2Session]] = []
         guard = threading.Lock()
@@ -1829,8 +1975,13 @@ class _H2Pool:
         def work(ip: str) -> None:
             sess: _H2Session | None = None
             t0 = time.time()
+            # 记录失败发生在哪一层：connect（TCP/TLS 连不上）还是 probe
+            # （能连上，但这个 IP 不服务该 host / 预检超时）。
+            # 两者必须区分：全是 connect 失败时，HEAD 兜底也必然连不上。
+            stage = 'connect'
             try:
                 tls, rip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=ip)
+                stage = 'probe'
                 ech_ok = ech_effective(tls, host) if ech_bytes else False
                 sess = _H2Session(host, tls, rip, ctx, ech_ok)
                 score = measure(host, sess)
@@ -1850,11 +2001,12 @@ class _H2Pool:
                 )
             except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
+                key = f'{stage}:{name}'
                 with guard:
-                    fails[name] = fails.get(name, 0) + 1
+                    fails[key] = fails.get(key, 0) + 1
                 log.debug(
-                    '[%s] %s %s 失败（%.0fms）: %s: %s',
-                    tag, host, ip, (time.time() - t0) * 1000, name, e,
+                    '[%s] %s %s 失败（%.0fms，%s 阶段）: %s: %s',
+                    tag, host, ip, (time.time() - t0) * 1000, stage, name, e,
                 )
             finally:
                 if sess is not None:
@@ -1869,12 +2021,18 @@ class _H2Pool:
             while True:
                 now = time.time()
                 if results and first_at is None:
-                    first_at = now
-                    if grace > 0:
-                        log.debug(
-                            '[%s] %s 首个结果 %.0fms，再等 %.1fs 看有无更快的',
-                            tag, host, (now - t_all) * 1000, grace,
-                        )
+                    # ★ 传了 usable 时，只有出现「可接受」结果才开始 grace 计时。
+                    #   否则快而无用的结果（301 空 body）会把 grace 窗口耗掉。
+                    ready = usable is None or any(
+                        usable(sc, ip) for sc, ip, _ in results
+                    )
+                    if ready:
+                        first_at = now
+                        if grace > 0:
+                            log.debug(
+                                '[%s] %s 首个可用结果 %.0fms，再等 %.1fs 看有无更快的',
+                                tag, host, (now - t_all) * 1000, grace,
+                            )
                 if done.is_set():
                     break
                 if first_at is not None and now - first_at >= grace:
@@ -1898,56 +2056,113 @@ class _H2Pool:
         #   那条会话就永远没人关 -> 泄漏。
         with guard:
             snapshot = list(results)
+            fails_snapshot = dict(fails)
         log.debug(
             '[%s] %s 并发探测结束：成功 %d/%d，失败原因 %s，总耗时 %.0fms',
             tag, host, len(snapshot), len(cands),
-            fails or '无', (time.time() - t_all) * 1000,
+            fails_snapshot or '无', (time.time() - t_all) * 1000,
         )
-        return snapshot
+        return snapshot, fails_snapshot
 
     def _pick_fastest(
         self, host: str, ips: list[str], ech_bytes: bytes | None
-    ) -> tuple[float, str, _H2Session] | None:
-        '''从候选里挑真实速度最快的一个，返回 (kbps, ip, 会话)。'''
+    ) -> tuple[tuple[float, str, _H2Session] | None, dict[str, int]]:
+        '''从候选里挑真实速度最快的一个。
+
+        返回 ((kbps, ip, 会话) | None, 失败统计)。失败统计带阶段前缀
+        （connect: / probe:），供 _new 判断要不要再跑 HEAD 兜底。
+        '''
         cands = ips[: max(1, self.cfg.probe_top_n)]
         if not cands:
-            return None
-        # 排序依据：预估下载 300KB 的总耗时 = TTFB + 300/吞吐。
-        # 用户感知的是「这一页要多久」，只看吞吐会忽略首字节延迟。
-        ref_kb = 300.0
+            return None, {}
+        # 排序依据：预估传完 ref_kb 的总耗时 = TTFB + ref_kb/吞吐。
+        # 用户感知的是「要多久才能看到内容」，只看吞吐会忽略首字节延迟。
+        # ref_kb 按域名类型分档，见 _pick_params 的说明。
+        ref_kb, early_stop_ms = _pick_params(host)
+        # ★ 把「按什么标准排的」写清楚：排查「为什么选了一个慢 IP」时，
+        #   先看这一行就能知道当前用的是哪套权重，而不是去猜。
+        log.debug(
+            '[pick] %s 分档=%s ref_kb=%.0fKB early_stop=%.0fms 参与候选=%d',
+            host,
+            '文件型' if ref_kb == _FILE_REF_KB else '页面型',
+            ref_kb, early_stop_ms, len(cands),
+        )
         kbps_of: dict[str, float] = {}
 
         def measure(h: str, sess: _H2Session) -> float:
             ttfb_ms, kbps = self._probe(h, sess)
             kbps_of[sess.ip] = kbps
-            est = ttfb_ms + ((ref_kb / kbps) * 1000.0 if kbps > 0 else 0.0)
+            # ★ kbps == 0 表示探测请求没有正文（301 / 204 等），量不出吞吐。
+            #   绝不能按「0 成本」算：不服务该 host 的 IP 会回 301 + 空 body，
+            #   TTFB 天然最低，按 0 成本算会让它拿下全场最小分，还会被
+            #   early_stop 立即锁定，把真正能传的候选（206 + 518KB/s）挤掉。
+            #   按保守低吞吐折算，让它排在真能传输的候选之后；
+            #   若全部候选都无正文（raw 根路径本来就 301），相对顺序仍按 TTFB 排。
+            eff_kbps = kbps if kbps > 0 else _ASSUMED_MIN_KBPS
+            est = ttfb_ms + (ref_kb / eff_kbps) * 1000.0
             log.debug(
-                '[pick] %s %s TTFB=%.0fms 吞吐=%.0fKB/s 预估%.0fKB耗时=%.0fms',
-                h, sess.ip, ttfb_ms, kbps, ref_kb, est,
+                '[pick] %s %s TTFB=%.0fms 吞吐=%.0fKB/s%s 预估%.0fKB耗时=%.0fms',
+                h, sess.ip, ttfb_ms, kbps,
+                '' if kbps > 0 else '（无正文，按%.0fKB/s折算）' % _ASSUMED_MIN_KBPS,
+                ref_kb, est,
             )
             return est
 
-        found = self._race_candidates(
+        found, fails = self._race_candidates(
             host, cands, ech_bytes, measure,
-            tag='pick', first_wins=False, grace=0.6, early_stop=900.0,
+            tag='pick', first_wins=False, grace=0.6, early_stop=early_stop_ms,
+            # ★ 只有「量出吞吐」的结果才算可接受，grace 才从那时开始计时。
+            #   raw 例外：它的所有候选根路径都是 301（无正文），若也要求
+            #   「量出吞吐」就永远等不到，白等到 hard_cap。对已知无正文的
+            #   域名保持原行为（任意结果即计时），相对顺序仍按 TTFB 排。
+            usable=(
+                None if host in _FASTLY_ONLY_HOSTS
+                else (lambda sc, ip: kbps_of.get(ip, 0.0) > 0)
+            ),
         )
         if not found:
             log.debug('[pick] %s 无任何候选通过吞吐预检', host)
-            return None
+            return None, fails
         found.sort(key=lambda x: x[0])
-        log.debug(
-            '[pick] %s 排名（预估%.0fKB耗时）: %s',
-            host, ref_kb,
-            ', '.join('%.0fms(%s)' % (sc, ip) for sc, ip, _ in found),
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            # ★ 「全部无正文」是「有 IP 不服务这个 host」的强信号：
+            #   _probe 用 GET / 判健康，不服务该 host 的 IP 会回 301 + 空 body，
+            #   此时只能按 TTFB 排序，选出的 IP 未必真能拿到内容。
+            no_body = [ip for _sc, ip, _s in found if kbps_of.get(ip, 0.0) <= 0]
+            if len(no_body) == len(found):
+                log.debug(
+                    '[pick] %s %d 个候选全部无正文，只能按 TTFB 排序'
+                    '（可能有 IP 不服务该 host）',
+                    host, len(found),
+                )
+            elif no_body:
+                log.debug(
+                    '[pick] %s %d/%d 个候选无正文（按 %.0fKB/s 折算）：%s',
+                    host, len(no_body), len(found), _ASSUMED_MIN_KBPS,
+                    ', '.join(no_body),
+                )
+            log.debug(
+                '[pick] %s 排名（ref_kb=%.0fKB）: %s',
+                host, ref_kb,
+                ', '.join('%.0fms(%s)' % (sc, ip) for sc, ip, _ in found),
+            )
         best = found[0]
         for _, _, s in found[1:]:
             s.close()
+        # ★ 带上「与次优的差距」：差距很小时这个选择不稳定，
+        #   下次网络抖动就可能换 IP。排查「IP 老是变」时看这个。
+        best_kbps = kbps_of.get(best[1], 0.0)
+        if len(found) > 1:
+            gap = '，比次优 %s 快 %.0fms' % (found[1][1], found[1][0] - best[0])
+        else:
+            gap = '（唯一通过的候选）'
         log.debug(
-            '[pick] %s 选定 %s（预估%.0fms / %.0fKB/s），已关掉其余 %d 条候选会话',
-            host, best[1], best[0], kbps_of.get(best[1], 0.0), len(found) - 1,
+            '[pick] %s 选定 %s（est=%.0fms 吞吐=%.0fKB/s%s）%s，已关掉其余 %d 条候选会话',
+            host, best[1], best[0], best_kbps,
+            '' if best_kbps > 0 else ' 无正文',
+            gap, len(found) - 1,
         )
-        return kbps_of.get(best[1], 0.0), best[1], best[2]
+        return (kbps_of.get(best[1], 0.0), best[1], best[2]), fails
 
     def _fallback_pick(
         self, host: str, ips: list[str], ech_bytes: bytes | None
@@ -1967,7 +2182,7 @@ class _H2Pool:
             self._probe_head(h, sess)
             return 0.0
 
-        found = self._race_candidates(
+        found, _fails = self._race_candidates(
             host, cands, ech_bytes, measure, tag='fallback', first_wins=True,
         )
         if not found:
@@ -2067,15 +2282,29 @@ class _H2Pool:
                     host, round_no + 1, len(ips), min(len(ips), self.cfg.probe_top_n),
                 )
                 t_pick = time.time()
-                picked = self._pick_fastest(host, ips, ech_bytes)
+                picked, pick_fails = self._pick_fastest(host, ips, ech_bytes)
                 if picked is None:
-                    # ★ 吞吐测速全军覆没时的兜底：退回最便宜的 HEAD 存活检查。
-                    #   没有这一步就会出现「20 个候选均未建立会话」的 502，
-                    #   而实际上那些 IP 能连、只是在当前网络下测不出速度。
-                    log.debug(
-                        '[pick] %s 吞吐测速未得出结果，退回 HEAD 存活检查兜底', host
-                    )
-                    picked = self._fallback_pick(host, ips, ech_bytes)
+                    if _all_connect_failed(pick_fails):
+                        # ★ 所有候选都卡在 TCP/TLS 层：HEAD 兜底同样要建连，
+                        #   必然也超时，白等一个 hard_cap（实测 4s）。
+                        #   网络故障时这一点尤其明显。
+                        log.debug(
+                            '[pick] %s 候选全部卡在连接层（%s），跳过 HEAD 兜底',
+                            host, pick_fails,
+                        )
+                        # 报错文案要如实说明「没跑兜底」，否则排查时会被误导。
+                        last = last or RuntimeError(
+                            f'{host} 候选全部连不上（{pick_fails}），未尝试 HEAD 兜底'
+                        )
+                    else:
+                        # ★ 吞吐测速全军覆没时的兜底：退回最便宜的 HEAD 存活检查。
+                        #   没有这一步就会出现「20 个候选均未建立会话」的 502，
+                        #   而实际上那些 IP 能连、只是在当前网络下测不出速度。
+                        log.debug(
+                            '[pick] %s 吞吐测速未得出结果，退回 HEAD 存活检查兜底',
+                            host,
+                        )
+                        picked = self._fallback_pick(host, ips, ech_bytes)
                 t_pick_ms = (time.time() - t_pick) * 1000
                 if picked is not None:
                     kbps, ip, sess = picked
@@ -2117,8 +2346,7 @@ class _H2Pool:
         #   （linux.do 往往只有 2 个，GitHub 有 10+）。写死 probe_top_n*2
         #   会让人以为试了 20 个，排查时反而被误导。
         raise RuntimeError(
-            f'{host} 两轮候选均未建立可用会话（已含 HEAD 兜底）: '
-            f'{type(last).__name__}: {last}'
+            f'{host} 两轮候选均未建立可用会话: {type(last).__name__}: {last}'
         )
 
     def _probe(self, host: str, sess: _H2Session) -> tuple[float, float]:
@@ -2354,11 +2582,16 @@ def request(
     body: bytes | None = None,
     port: int = 443,
     stream: bool = False,
+    timeout: float | None = None,
 ) -> tuple[UpstreamResponse, str, bool]:
     '''发请求：走 h2 会话池（多路复用 + 复用握手）。返回 (响应, IP, ECH 是否生效)。
 
     stream=True 时，h2 路径返回带 body_iter 的响应（边收边给），
     调用方需要逐块消费；h1 路径与非流式回退时 body_iter 为 None。
+
+    timeout 覆盖默认的 cfg.read_timeout（None = 用默认）。
+    ★ 存在的理由：raw 直连需要比 60s 短得多的超时，到点好尽快回落镜像；
+      而长轮询站点恰好需要 60s。两条路径的诉求相反，不能共用一个值。
     '''
     if port != 443:
         return _request_oneshot(
@@ -2377,7 +2610,9 @@ def request(
         try:
             sess = pool.get(url_host, ech_bytes)
             resp = sess.request(
-                url_host, path, method, headers, body, cfg.read_timeout, stream=stream
+                url_host, path, method, headers, body,
+                cfg.read_timeout if timeout is None else timeout,
+                stream=stream,
             )
             # ★ 流式请求不能在这里记成功：此时只拿到了响应头，正文还没传。
             #   成败由 _iter_body 在正文真正传完（或失败）时反馈，
