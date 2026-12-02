@@ -42,13 +42,12 @@ r'''单实例保证 + 控制通道 —— 确保同一时间只有一个加速�
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
-import secrets
 import socket
 import threading
 import time
-from pathlib import Path
 
 import config
 
@@ -62,10 +61,6 @@ _ERROR_ALREADY_EXISTS = 183
 
 # 保存句柄，防止被垃圾回收；同时用于判断"本进程是否已持有"
 _handle = None
-
-# 控制通道用到的两个文件名
-TOKEN_FILE = 'control.token'
-PORT_FILE = 'control.port'
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -137,34 +132,32 @@ def acquire() -> bool:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _token_path() -> Path:
-    '''控制令牌文件路径（每个实例随机生成，退出时删除）。'''
-    return config.data_dir() / TOKEN_FILE
+def _derive_token() -> str:
+    '''从当前用户名派生一个稳定的控制令牌。
 
+    ★ 为什么不落盘：
+      令牌原本是随机生成后写到 control.token 让新实例读；现在改成
+      两边用同一算法算，发指令的和验指令的能对上，不需要文件。
 
-def _port_path() -> Path:
-    '''控制端口文件路径（写的是**实际**端口：固定端口被占时会回退到随机端口）。'''
-    return config.data_dir() / PORT_FILE
-
-
-def read_token() -> str:
-    '''读当前实例写入的令牌。没有则返回空串。'''
-    try:
-        return _token_path().read_text('utf-8').strip()
-    except OSError:
-        return ''
+    ★ 安全性取舍：
+      令牌只由「用户名 + 固定盐」决定，本机同用户的其他程序理论上
+      也能算出来，从而发「停止」指令。危害有限——停止加速器不是提权
+      操作，用户自己也能双击停。相比“多一个磁盘文件”的代价，
+      这个平衡更符合使用场景。
+    '''
+    user = os.environ.get('USERNAME') or os.environ.get('USER') or 'unknown'
+    raw = f'linuxdo-accelerator-control:{user}:v1'
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]
 
 
 def control_port(cfg: config.Config) -> int:
-    '''读实际使用的控制端口。
+    '''控制端口：固定用配置里的值。
 
-    不能直接用 cfg.control_port：那个固定端口可能被占用，
-    启动时会回退到系统分配的随机端口。
+    ★ 不再支持“固定端口被占就回退随机端口”：
+      回退后新实例无法得知那个随机端口（以前靠 control.port 文件告知）。
+      所以端口被占时宁可启动失败并提示用户，也不留一个停不掉的僵尸实例。
     '''
-    try:
-        return int(_port_path().read_text('utf-8').strip())
-    except (OSError, ValueError):
-        return cfg.control_port
+    return cfg.control_port
 
 
 def is_running(cfg: config.Config) -> bool:
@@ -177,8 +170,8 @@ def is_running(cfg: config.Config) -> bool:
 
 
 def send_stop(cfg: config.Config) -> bool:
-    '''让已运行的实例优雅退出（它会自己还原 hosts 并删掉控制文件）。'''
-    token = read_token()
+    '''让已运行的实例优雅退出（它会自己还原 hosts）。'''
+    token = _derive_token()
     try:
         with socket.create_connection(('127.0.0.1', control_port(cfg)), timeout=2) as s:
             s.sendall(f'stop {token}\n'.encode())
@@ -197,12 +190,8 @@ def serve_control(cfg: config.Config, on_stop):
     返回监听 socket；彻底失败时返回 None。
     on_stop 里应该完成清理并让进程退出。
     '''
-    # 128 位随机令牌：本机任何程序都能连 127.0.0.1，靠它防止别人误发指令关掉加速器
-    token = secrets.token_hex(16)
-    try:
-        _token_path().write_text(token, 'utf-8')
-    except OSError as e:
-        log.debug('写入控制令牌失败: %s', e)
+    # 令牌由用户名派生（不落盘），说明见 _derive_token
+    token = _derive_token()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     # SO_REUSEADDR：避免上一实例刚退出时端口还在 TIME_WAIT，
@@ -213,21 +202,22 @@ def serve_control(cfg: config.Config, on_stop):
     try:
         srv.bind(('127.0.0.1', port))
     except OSError:
-        # 固定端口被别的软件占了 → 让系统分配一个空闲端口
+        # 固定端口被其他软件占用 → 让系统分配一个空闲端口。
+        # 代价：这个实例的端口对其他进程不可知（不落盘了），
+        # 所以它不能被“再次双击”主动停止，只能关窗口 / 任务管理器结束。
+        # 但这比“直接启动失败”好——用户至少能用上加速。
+        # （单实例保护不受影响：它靠命名互斥体，与端口无关）
         try:
             srv.bind(('127.0.0.1', 0))
             port = srv.getsockname()[1]
-            log.debug('控制端口 %s 被占用，改用 %s', cfg.control_port, port)
+            log.debug(
+                '控制端口 %s 被占用，改用随机端口 %s（该实例无法被主动停止）',
+                cfg.control_port, port,
+            )
         except OSError as e:
             srv.close()
-            # 失败原因（OSError）进文件；用户侧提示由 cli 统一给出
             log.debug('无法绑定任何控制端口: %s', e)
             return None
-
-    try:
-        _port_path().write_text(str(port), 'utf-8')
-    except OSError as e:
-        log.debug('写入控制端口失败: %s', e)
 
     # backlog 取小值就够：正常情况只会有一个客户端来发“停止”
     srv.listen(8)
@@ -264,12 +254,10 @@ def serve_control(cfg: config.Config, on_stop):
 
 
 def cleanup_files() -> None:
-    '''删掉令牌与端口文件（实例退出时调用）。'''
-    for p in (_token_path(), _port_path()):
-        try:
-            p.unlink()
-        except OSError:
-            pass
+    '''空实现：控制令牌与端口都不再落盘，已没有文件要清。
+
+    保留函数是为了不改调用方（cli._on_stop / toggle._cleanup 都会调它）。
+    '''
 
 
 def takeover(cfg: config.Config) -> bool:

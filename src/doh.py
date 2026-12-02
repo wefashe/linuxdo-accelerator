@@ -435,13 +435,43 @@ def query_first(name: str, endpoints: list[str], qtype: int = TYPE_HTTPS) -> tup
     raise RuntimeError('所有 DoH 端点均失败 ->\n  ' + '\n  '.join(errors))
 
 
-def https_record(name: str, endpoints: list[str]) -> HttpsRecord | None:
-    '''查询某个域名的 HTTPS 记录并解析。没有这条记录时返回 None。'''
-    buf, _ep = query_first(name, endpoints, TYPE_HTTPS)
-    for rtype, rdata in parse_records(buf):
-        if rtype == TYPE_HTTPS:
-            # 正常情况下只会有一条；有多条时取第一条（通常优先级最高）
-            return parse_https(rdata)
+def https_record(
+    name: str, endpoints: list[str], total_timeout: float = 5.0
+) -> HttpsRecord | None:
+    '''查询某个域名的 HTTPS 记录并解析。没有这条记录时返回 None。
+
+    ★ 为什么并发查所有端点（而不是像以前那样用 query_first 串行）：
+      ECH 查询是热路径——每个域名首次请求都要走一次。而单个 DoH 端点卡住
+      时要等满 TIMEOUT（15 秒），实测过 get('github.com') 花 15.8 秒。
+      并发后总耗时 ≈ 最快的那个端点（实测 0.2~0.7 秒），再用 total_timeout 封顶。
+
+    ★ 任一端点返回了有效 HTTPS 记录就立即返回；
+      全部端点都说“没有”才返回 None（不因某个端点慢而无限等）。
+    '''
+    if not endpoints:
+        return None
+
+    pool = ThreadPoolExecutor(max_workers=min(8, len(endpoints)))
+    futures = {pool.submit(query, ep, name, TYPE_HTTPS): ep for ep in endpoints}
+    try:
+        for fut in as_completed(futures, timeout=total_timeout):
+            try:
+                buf = fut.result()
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+                # 单个端点失败不影响其他端点
+                log.debug('HTTPS 记录 %s 经 %s 失败: %s', name, futures[fut], type(e).__name__)
+                continue
+            for rtype, rdata in parse_records(buf):
+                if rtype == TYPE_HTTPS:
+                    # 正常情况下只会有一条；有多条时取第一条（通常优先级最高）
+                    return parse_https(rdata)
+    except FutureTimeout:
+        log.debug('HTTPS 记录 %s 查询超时（%.1fs）', name, total_timeout)
+    finally:
+        for f in futures:
+            f.cancel()
+        # wait=False：超时后的后台查询不阻塞主流程
+        pool.shutdown(wait=False)
     return None
 
 

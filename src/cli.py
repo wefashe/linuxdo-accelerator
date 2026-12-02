@@ -19,7 +19,13 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import ca, config, doh, ech, hosts, notice, transport
+import ca
+import config
+import doh
+import ech
+import hosts
+import notice
+import transport
 
 log = logging.getLogger(__name__)
 
@@ -96,18 +102,14 @@ def cmd_resolve(a: argparse.Namespace) -> int:
 
 def cmd_ech(a: argparse.Namespace) -> int:
     cfg = _cfg()
-    cache = config.CACHE_PATH
     if a.clear:
-        if cache.exists():
-            cache.unlink()
-            print(f'已清空缓存 {cache}')
-        else:
-            print('缓存文件不存在')
+        # 缓存只在内存里（进程退出即失效），单次命令的进程没有可清的缓存
+        print('缓存只在内存中（进程退出即失效），无需清理')
         return 0
     prov = _provider(cfg)
     for host in a.domains or cfg.proxy_domains:
         print(prov.describe(host))
-    print(f'\n缓存文件: {cache}')
+    print('\n缓存: 仅内存（进程内有效，不落盘）')
     return 0
 
 
@@ -211,7 +213,7 @@ def cmd_start(a: argparse.Namespace) -> int:
 
 def cmd_status(a: argparse.Namespace) -> int:
     cfg = _cfg()
-    print(f'配置: {config.CONFIG_PATH}')
+    print('配置: 内置在代码中（不生成配置文件）')
     print(f'数据: {config.data_dir()}')
     print(f'DoH 端点: {", ".join(cfg.doh_endpoints)}')
     print(f'接管域名: {", ".join(cfg.proxy_domains)}')
@@ -289,6 +291,10 @@ def _run() -> int:
     ap = build_parser()
     a = ap.parse_args()
     setup_logging(a.verbose)
+
+    # 清理上次被强杀遗留的 onefile 解压目录（每个约 35 MB）。
+    # 放在日志配置之后：清理结果要能写进文件，也只在打包运行时生效。
+    config.cleanup_stale_mei()
 
     # 静默子进程：由提权父进程拉起，日志只写文件，父进程负责 tail 展示。
     if a.quiet:

@@ -33,15 +33,15 @@ Cloudflare 全球边缘共用同一组 ECH 密钥。实测 linux.do 和 jsdelivr
 from __future__ import annotations
 
 import base64
-import json
 import logging
 import os
 import queue
-import re
+import shutil
+import sys
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import doh
@@ -54,13 +54,6 @@ log = logging.getLogger(__name__)
 # 属于纯浪费，缓存起来只算一次。
 _data_dir_cache: Path | None = None
 _log_dir_cache: Path | None = None
-
-# 域名合法性检查。配置是明文可改的，而 proxy_domains 会直接写进系统 hosts
-# 和证书 SAN——一条带换行的“域名”能往 hosts 里注入任意行。所以在入口挡掉。
-_DOMAIN_RE = re.compile(
-    r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
-    r'(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
-)
 
 
 def data_dir() -> Path:
@@ -125,6 +118,68 @@ def set_verbose(on: bool) -> None:
 def is_verbose() -> bool:
     '''读取全局 verbose 开关（供重新配置日志时使用）。'''
     return _verbose
+
+
+def cleanup_stale_mei(max_age_hours: float = 24.0) -> None:
+    '''清理自己遗留的 PyInstaller onefile 解压目录。
+
+    【背景】
+    onefile 每次运行都把 exe 解压到 %TEMP%\\_MEIxxxxxx\\（约 35 MB），
+    正常退出会自动删除；被任务管理器强杀 / 崩溃 / 断电时清理钩子跑不完，
+    目录就留下了。实测 7 个残留就占 250 MB。
+
+    【怎么保证不误删】六条全满足才动手，宁可漏删不误删：
+      ① 只在打包运行（sys.frozen）时执行——源码运行没这种目录
+      ② 跳过当前进程正在用的 sys._MEIPASS
+      ③ 目录名以 _MEI 开头
+      ④ 目录内同时有 utls 和 cryptography 子目录
+         —— 这是本程序特有的依赖组合，别的 PyInstaller 程序不会同时用
+      ⑤ 修改时间早于 max_age_hours 小时
+         （24 小时：一个实例活过一整天的概率极低）
+      ⑥ 删不掉（文件被占用）就跳过，不抛异常
+    '''
+    if not getattr(sys, 'frozen', False):
+        return
+    current = getattr(sys, '_MEIPASS', None)
+    try:
+        current_path = Path(current).resolve() if current else None
+    except OSError:
+        current_path = None
+
+    temp = Path(os.environ.get('TEMP') or tempfile.gettempdir())
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    freed = 0
+    try:
+        candidates = list(temp.glob('_MEI*'))
+    except OSError:
+        return
+
+    for d in candidates:
+        try:
+            if not d.is_dir():
+                continue
+            if current_path is not None and d.resolve() == current_path:
+                continue  # 当前进程正在用
+            # 特征校验：这两个目录同时出现，基本只可能是本程序
+            if not (d / 'utls').is_dir() or not (d / 'cryptography').is_dir():
+                continue
+            if d.stat().st_mtime > cutoff:
+                continue  # 太新，可能是别的实例刚启动
+            size = sum(f.stat().st_size for f in d.rglob('*') if f.is_file())
+            shutil.rmtree(d)
+            removed += 1
+            freed += size
+        except OSError as e:
+            # 被占用（可能另一个实例还在跑）→ 跳过，下次再试
+            log.debug('清理遗留目录 %s 失败（可能被占用）：%s', d.name, e)
+
+    if removed:
+        # INFO：释放了磁盘空间，是用户该知道的事
+        log.info(
+            '已清理 %d 个遗留的临时解压目录，释放 %.1f MB',
+            removed, freed / 1024 / 1024,
+        )
 
 
 class _AsyncConsoleStream:
@@ -403,9 +458,10 @@ def milestone(step: int, total: int, stage: str, **kv) -> None:
     log.debug('启动里程碑 %d/%d %s: %s', step, total, stage, detail)
 
 
-# 这两个路径是模块级常量：一导入 config 就确定下来。
-CONFIG_PATH = data_dir() / 'config.json'
-CACHE_PATH = data_dir() / 'ech-cache.json'
+# ★ 不再有配置文件：所有参数内置在 Config 的默认值里。
+#   用户要求「除了日志文件和证书文件，不允许额外生成文件在本地」，
+#   所以 config.json / ech-cache.json 都已改成纯内存实现。
+#   改配置只能改这里的默认值后重新打包。
 
 
 @dataclass
@@ -417,10 +473,18 @@ class Config:
     '''
 
     # ── DNS 相关 ────────────────────────────────────────────────
-    # 多个 DoH 服务器，按顺序尝试。第一个不行就用第二个……
-    # 默认这个是第三方提供的私有 DoH（比公共 DoH 更不容易被限流）。
+    # 多个 DoH 服务器，并发查询后合并去重（见 doh.addresses 的 multi 参数）。
+    # ★ 为什么要 3 个：不同服务给的 IP 类型不一样——
+    #   实测 oaifree 给 140.82.x（GitHub 自有，慢）、
+    #   doh.pub / alidns 给 20.x（Azure，45~70ms）。
+    #   只用一个端点拿到的候选很单一，测速排序也救不回来。
+    #   公共 DoH（1.1.1.1 / dns.google）实测连不上，所以不列。
     doh_endpoints: list[str] = field(
-        default_factory=lambda: ['https://aaa.ddd.oaifree.com/query-dns']
+        default_factory=lambda: [
+            'https://aaa.ddd.oaifree.com/query-dns',
+            'https://doh.pub/dns-query',
+            'https://dns.alidns.com/dns-query',
+        ]
     )
     # 备用域名：当目标域名的 ECH 配置拿不到时，改问这个域名。
     # 前提是它和目标域名共用同一把 Cloudflare 公钥（见模块顶部的解释）。
@@ -546,8 +610,13 @@ class Config:
     # 实测存在「TCP/TLS 都通但 HTTP 不响应」的半死 IP（如 140.82.113.4：
     # TLS 469ms 成功，h2 请求 4 秒超时），open_tls 只验证到 TLS 层挑不出来，
     # 一旦选中就会卡到 read_timeout（60 秒），用户看到的是页面一直转。
-    probe_timeout: float = 3.0   # 单个候选的预检超时（秒）
-    probe_max_tries: int = 3     # 最多换几个候选（每个要付一次 TCP+TLS+HEAD）
+    probe_timeout: float = 2.0   # 单个候选的预检超时（秒）
+    probe_max_tries: int = 6     # 最多换几个候选（每个要付一次 TCP+TLS+HEAD）
+    # ★ 为什么是 2s / 6 次（之前是 3s / 3 次）：
+    #   实测健康的 h2 预检只要 199~214ms，2 秒有 10 倍余量；
+    #   而候选池有 14 个，只试 3 个太少——出现过“前 3 个都半死
+    #   → 直接报错”的情况，但第 4~6 个其实是好的。
+    #   最坏耗时 6×2=12 秒，但通常第 1~2 个就成功。
 
     # ── GitHub 候选 IP ────────────────────────────────────────
     # 除了 DoH 解析，还会从 GitHub 官方 meta API 拉 IP 段（权威），
@@ -631,103 +700,19 @@ def domain_groups(domains: list[str]) -> list[tuple[str, list[str]]]:
     return list(groups.items())
 
 
-def load_config(path: Path | None = None) -> Config:
-    '''读取配置文件；文件不存在或损坏时用默认值并重写一份。
+def load_config() -> Config:
+    '''返回内置配置（纯内存，不读写任何文件）。
 
-    ★ 为什么每个字段都要校验类型？
-      配置文件是明文 JSON，用户可以手改。手改出错很常见，比如：
-        "listen_port": "443"     ← 写成字符串
-        "proxy_domains": []      ← 清空了
-      如果不校验：
-        - 字符串端口会一路传到 socket.bind() 才炸，报错信息还很难懂
-        - 空域名列表会让代理"一个域名都不接管"，用户以为程序坏了
-      所以这里在入口就挡住，并留下一条 warning 提示用户。
+    ★ 为什么不落盘：
+      用户要求「除了日志文件和证书文件，不允许额外生成文件在本地」。
+      所以配置全部内置在 Config 的默认值里，按实测最优设置：
+        - doh_endpoints：3 个端点（不同类型 IP 合并后候选更全）
+        - connect_timeout：3 秒（坏 IP 快速失败）
+        - proxy_domains：49 个（linux.do / idcflare / GitHub 全站）
+
+      代价：用户无法自己调参数。要改就改 Config 的默认值并重新打包。
     '''
-    p = path or CONFIG_PATH
-    try:
-        raw = json.loads(p.read_text('utf-8'))
-        if not isinstance(raw, dict):
-            raise ValueError('配置内容不是 JSON 对象')
-    except (OSError, ValueError):
-        # 文件不存在 / 损坏 / 不是对象 → 全部走重建默认配置
-        cfg = Config()
-        save_config(cfg, p)
-        return cfg
-
-    known = {f for f in Config.__dataclass_fields__}
-    defaults = Config()
-    values: dict[str, object] = {}
-
-    for k, v in raw.items():
-        if k not in known:
-            continue  # 不认识的字段直接忽略（兼容旧版本配置）
-        default = getattr(defaults, k)
-
-        if default is None:
-            # 可选字段（当前只有 hosts_ip: str | None）：允许 null 或字符串。
-            # 不校验的话，写成数字/列表会一路传到 hosts 写入与证书 SAN
-            if v is not None and not isinstance(v, str):
-                log.warning('配置项 %s 的值不合理，已忽略（保留默认）', k)
-                continue
-        else:
-            if isinstance(default, bool):
-                # ★ bool 必须单独判断：Python 里 True/False 也是 int，
-                #   如果按 int 判断，"verify_upstream": 1 会被当成合法值。
-                ok = isinstance(v, bool)
-            elif isinstance(default, float):
-                # 浮点字段允许传整数（30 和 30.0 等价）
-                ok = isinstance(v, (int, float)) and not isinstance(v, bool)
-            elif isinstance(default, list):
-                # 必须是非空的字符串列表：空列表会让程序什么都不接管
-                ok = (
-                    isinstance(v, list)
-                    and bool(v)
-                    and all(isinstance(x, str) for x in v)
-                )
-            else:
-                ok = isinstance(v, type(default))
-
-            if not ok:
-                log.warning('配置项 %s 的值不合理，已忽略（保留默认）', k)
-                continue
-
-        values[k] = v
-
-    # ★ 接管的域名还要过一道合法性检查。它们会被写进系统 hosts，
-    # 也会进证书 SAN；不合法的项（含换行、空格、通配符）必须挡掉。
-    raw_domains = values.get('proxy_domains')
-    if isinstance(raw_domains, list):
-        clean: list[str] = []
-        for d in raw_domains:
-            t = d.strip().lower().rstrip('.')
-            if _DOMAIN_RE.match(t):
-                clean.append(t)
-            else:
-                log.warning('配置项 proxy_domains 含非法域名，已忽略：%r', d)
-        if clean:
-            values['proxy_domains'] = clean
-        else:
-            values.pop('proxy_domains')
-
-    cfg = Config(**values)  # type: ignore[arg-type]
-
-    # ★ 默认接管的域名始终生效。
-    # 配置文件一旦生成就不会被默认值覆盖。如果新版本增加了要接管的域名
-    # （比如后来加的 GitHub 系列），老用户的 config.json 里没有，那些域名
-    # 就永远不会被接管，本地证书也不会包含它们（导致证书域名不符）。
-    # 这里做一次内存合并，不写回文件，保证升级后立即生效。
-    for d in defaults.proxy_domains:
-        if d not in cfg.proxy_domains:
-            cfg.proxy_domains.append(d)
-
-    return cfg
-
-
-def save_config(cfg: Config, path: Path | None = None) -> None:
-    '''把配置写成 JSON 文件（带缩进，用户手工编辑时看得清）。'''
-    p = path or CONFIG_PATH
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(asdict(cfg), indent=2, ensure_ascii=False), 'utf-8')
+    return Config()
 
 
 class EchProvider:
@@ -750,35 +735,13 @@ class EchProvider:
         返回 (None, 失败原因)
     '''
 
-    def __init__(self, cfg: Config, cache_path: Path | None = None) -> None:
+    def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        self.cache_path = cache_path or CACHE_PATH
-        # 内存里的缓存字典：{域名: {ech: base64字符串, expires: 时间戳, ...}}
+        # ★ 缓存只在内存，不再落盘：进程退出即失效。
+        #   理由同上（不生成额外文件）。代价是每次启动要重新查一次 ECH，
+        #   但常驻代理只在启动时付一次（约 0.2~0.7 秒/域名），可接受。
+        #   内存里的结构：{域名: {ech: base64字符串, expires: 时间戳, ...}}
         self._cache: dict[str, dict] = {}
-        self._load()
-
-    def _load(self) -> None:
-        '''启动时从磁盘读入缓存（这样重启后不用重新查）。
-
-        ★ 必须校验顶层是 dict：缓存文件是明文，用户可能手改或写坏。
-          以前只吞 JSONDecodeError，文件内容是 `[]` 时
-          self._cache.get() 会抛 AttributeError，而调用点不在
-          _fetch_upstream 的 try 里，结果每个请求都 500，
-          只能手动删缓存文件才能恢复。
-        '''
-        if self.cache_path.exists():
-            try:
-                data = json.loads(self.cache_path.read_text('utf-8'))
-            except (json.JSONDecodeError, OSError):
-                data = {}
-            self._cache = data if isinstance(data, dict) else {}
-
-    def _save(self) -> None:
-        '''把缓存写回磁盘。写失败不影响运行（内存里还有）。'''
-        try:
-            self.cache_path.write_text(json.dumps(self._cache, indent=2), 'utf-8')
-        except OSError:
-            pass
 
     def _cached(self, host: str) -> bytes | None:
         '''查内存缓存。命中且未过期才返回，否则返回 None。
@@ -824,20 +787,18 @@ class EchProvider:
             # float → int 截断存成整数秒；不会抛 ValueError（只有 int('abc') 才会）
             'fetched_at': int(time.time()),
         }
-        self._save()
 
     def _store(self, host: str, raw: bytes) -> None:
-        '''把 ECH 配置写入缓存并落盘。
+        '''把 ECH 配置写入内存缓存。
 
-        为什么要 base64？因为 ECH 是二进制，JSON 存不了裸字节，
-        base64 是"把二进制转成安全文本"的通用做法。
+        为什么要 base64？因为 ECH 是二进制，缓存条目沿用
+        与旧磁盘格式一致的文本表示，方便日志里打印与人工排查。
         '''
         self._cache[host] = {
             'ech': base64.b64encode(raw).decode(),
             'expires': time.time() + self.cfg.ech_cache_ttl,
             'fetched_at': int(time.time()),  # 记录抓取时间，便于人工排查（float→int 不会抛错）
         }
-        self._save()
 
     def get(self, host: str, use_cache: bool = True) -> tuple[bytes | None, str]:
         '''获取 ECH 配置。
