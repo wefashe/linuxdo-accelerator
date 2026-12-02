@@ -320,7 +320,7 @@ def _resolve_ips_fresh(
     # 是否 GitHub 域名：决定要不要上 meta / 内置段表这两个额外候选源。
     # ★ linux.do / idcflare.com 走原路径，只查 DoH（不排序也不预检？
     #   不——排序和预检现在对所有域名做，见下方）
-    if is_github_domain(host) and host.lower() not in _FASTLY_ONLY_HOSTS:
+    if is_github_domain(host) and not _is_fastly_only(host):
         # ★ 三方并行取候选，没有先后优先级：
         #   ① DoH 多端点  ② meta API  ③ 内置段表
         #   并行的好处：meta 可能因限流/网络受没几秒，不应该拖住其他两方。
@@ -329,15 +329,15 @@ def _resolve_ips_fresh(
         #   meta 内部已有自己的 deadline，外层只需给点调度余量。
         #   之前硬编码 2.5s，下调 meta 超时后整体还是慢。
         pool = ThreadPoolExecutor(max_workers=3)
-        # ★ 三方全上，**不按域名细分组**：
-        #   GitHub 的段会混给所有 GitHub 子域名，拿到不合适 IP 时会在
-        #   握手（证书不匹配）或 h2 预检（400/5xx）阶段被筛掉。
-        #   与其硬编码“哪类域名用哪个段”，不如让检查机制决定——
-        #   IP 段会变，检查逻辑不会。
+        # ★ 三方全上，但段表按域名分组（见 _github_seed_ips）：
+        #   GitHub 自有段对所有 GitHub 域名都适用；Copilot 的 Azure 段
+        #   只发给真正由它服务的域名。原来「不分组、让预检筛掉」的做法
+        #   在 _probe 把 3xx 判健康的前提下不成立——实测 Azure 节点对
+        #   render.githubusercontent.com 回 301，照样会被选中。
         sources = [
             ('DoH', pool.submit(doh.addresses, host, cfg.endpoints_for(host), multi=True)),
             ('meta', pool.submit(_github_meta_ips, cfg)),
-            ('内置段表', pool.submit(_github_seed_ips)),
+            ('内置段表', pool.submit(_github_seed_ips, host)),
         ]
         sources = tuple(sources)
         deadline = time.time() + cfg.github_meta_timeout + 0.3
@@ -378,7 +378,7 @@ def _resolve_ips_fresh(
         # ★ raw 与普通域名都走这里：只问 DoH。
         #   raw 在 Fastly 段，meta / 内置段表给的是 GitHub 自有段与 Azure 段，
         #   那些 IP 对 raw 一律回 301 空响应（实测 20.6.7.17）。
-        if host.lower() in _FASTLY_ONLY_HOSTS:
+        if _is_fastly_only(host):
             log.debug(
                 '[resolve] %s 是 Fastly 域名，只用 DoH 取候选（跳过 meta/段表）', host
             )
@@ -574,7 +574,45 @@ def is_github_domain(host: str) -> bool:
 #   140.82.x 与 Azure 段，拿到不服务该 host 的 IP 会返回 301 空响应，
 #   而 _probe 又把 3xx 当健康，于是错误 IP 会被写进学习记录。
 #   实测：raw 走三源时选中 20.6.7.17，拿到 301 + 0 字节。
-_FASTLY_ONLY_HOSTS = frozenset({'raw.githubusercontent.com'})
+# 托管在 Fastly 的域名（实测 2026-12，DoH 解析结果全部落在 185.199.108.0/22）。
+# ★ 140.82.x 与 Azure 段对它们一律返回 301；部分节点证书还是匹配的
+#   （GitHub 用通配证书），所以连证书校验都拦不住，只有 _probe 的 3xx
+#   判据能拦，而它把 3xx 当健康。结果就是「图片 / 头像加载不出来」。
+#
+# ★ 用显式清单而不是 githubusercontent.com 后缀：同一个后缀下还有两个
+#   例外必须留在三源里，否则候选池会从十几人缩到 DoH 给的 1~2 个：
+#     render.githubusercontent.com        → 140.82.x（GitHub 自有段）
+#     copilot-proxy.githubusercontent.com → 4.x（Azure，走 Copilot 段表）
+_FASTLY_ONLY_HOSTS = frozenset({
+    # githubusercontent.com 族（Fastly）
+    'raw.githubusercontent.com',
+    'avatars.githubusercontent.com',
+    'camo.githubusercontent.com',
+    'objects.githubusercontent.com',
+    'media.githubusercontent.com',
+    'user-images.githubusercontent.com',
+    'private-user-images.githubusercontent.com',
+    'desktop.githubusercontent.com',
+    'cloud.githubusercontent.com',
+    'gist.githubusercontent.com',
+    'marketplace.githubusercontent.com',
+    'github-registry-files.githubusercontent.com',
+    'pkg-containers.githubusercontent.com',
+})
+
+# 该域及其所有子域都在 Fastly（github.githubassets.com 属于这里）。
+_FASTLY_ONLY_SUFFIXES = (
+    'githubassets.com',
+    'githubstatus.com',
+)
+
+
+def _is_fastly_only(host: str) -> bool:
+    '''该域名是否托管在 Fastly（只能靠 DoH 拿候选）。'''
+    h = host.lower().rstrip('.')
+    if h in _FASTLY_ONLY_HOSTS:
+        return True
+    return any(h == s or h.endswith('.' + s) for s in _FASTLY_ONLY_SUFFIXES)
 
 
 def _sample_cidr(cidr: str, limit: int) -> list[str]:
@@ -599,15 +637,30 @@ def _sample_cidr(cidr: str, limit: int) -> list[str]:
     return [str(ip) for ip in list(net)[:limit]]
 
 
-def _github_seed_ips(limit: int = 12) -> list[str]:
+# 真正由 Copilot 的 Azure 段服务的域名。
+# ★ 实测（2026-12）：那些 Azure IP 对 github.com / api.github.com /
+#   render.githubusercontent.com 一律回 301，而 _probe 把 3xx 当健康，
+#   于是它们会被选中、页面或接口却拿不到内容。所以这一段只发给这里列出的域名。
+# ★ api.githubcopilot.com 不在此列：它实际解析到 140.82.112.21（GitHub 自有段），
+#   而且 is_github_host() 对它是 False，本来就只走 DoH。
+_COPILOT_HOSTS = frozenset({
+    'copilot-proxy.githubusercontent.com',
+})
+
+
+def _github_seed_ips(host: str, limit: int = 12) -> list[str]:
     '''用内置段表采候选 IP。不依赖网络，永远可用。
 
-    ★ 不再按域名选段：GitHub 自有段在前（网页用），Azure 段在后（Copilot）。
-      两类都进候选池，合不适合由握手 / h2 预检筛掉——
-      IP 段会变，检查逻辑不会，让机制决定比硬编码分组更耐得住变动。
+    ★ 按域名选段：GitHub 自有段（140.82.x）给所有 GitHub 域名；
+      Copilot 的 Azure 段只给 _COPILOT_HOSTS 里的域名。
+      原因见 _COPILOT_HOSTS 的注释——那批 IP 对普通 GitHub 域名不服务，
+      而 _probe 的 3xx 判据拦不住它们。
     '''
+    ranges = _GITHUB_WEB_RANGES
+    if host.lower() in _COPILOT_HOSTS:
+        ranges = _GITHUB_WEB_RANGES + _GITHUB_COPILOT_RANGES
     out: list[str] = []
-    for cidr in _GITHUB_WEB_RANGES + _GITHUB_COPILOT_RANGES:
+    for cidr in ranges:
         out.extend(_sample_cidr(cidr, 2))
         if len(out) >= limit:
             break
@@ -2116,7 +2169,7 @@ class _H2Pool:
             #   「量出吞吐」就永远等不到，白等到 hard_cap。对已知无正文的
             #   域名保持原行为（任意结果即计时），相对顺序仍按 TTFB 排。
             usable=(
-                None if host in _FASTLY_ONLY_HOSTS
+                None if _is_fastly_only(host)
                 else (lambda sc, ip: kbps_of.get(ip, 0.0) > 0)
             ),
         )
@@ -2125,19 +2178,21 @@ class _H2Pool:
             return None, fails
         found.sort(key=lambda x: x[0])
         if log.isEnabledFor(logging.DEBUG):
-            # ★ 「全部无正文」是「有 IP 不服务这个 host」的强信号：
-            #   _probe 用 GET / 判健康，不服务该 host 的 IP 会回 301 + 空 body，
-            #   此时只能按 TTFB 排序，选出的 IP 未必真能拿到内容。
+            # ★ 「量不出吞吐」不等于「没有 IP 服务这个 host」：
+            #   很多域名的根路径本来就返回 301/302（例如 avatars 返回
+            #   302 + 41 字节，但真实头像路径照样是 200），样本过小时
+            #   也归到这一类。两者后果一样——只能退回按 TTFB 排序，
+            #   所以这里只陈述事实，不下「不服务」的结论。
             no_body = [ip for _sc, ip, _s in found if kbps_of.get(ip, 0.0) <= 0]
             if len(no_body) == len(found):
                 log.debug(
-                    '[pick] %s %d 个候选全部无正文，只能按 TTFB 排序'
-                    '（可能有 IP 不服务该 host）',
+                    '[pick] %s %d 个候选的探测请求都量不出吞吐'
+                    '（根路径 3xx/空响应或样本过小），只能按 TTFB 排序',
                     host, len(found),
                 )
             elif no_body:
                 log.debug(
-                    '[pick] %s %d/%d 个候选无正文（按 %.0fKB/s 折算）：%s',
+                    '[pick] %s %d/%d 个候选量不出吞吐（按 %.0fKB/s 折算）：%s',
                     host, len(no_body), len(found), _ASSUMED_MIN_KBPS,
                     ', '.join(no_body),
                 )
@@ -2410,6 +2465,17 @@ class _H2Pool:
                 host, sess.ip, status, ttfb_ms,
             )
             return ttfb_ms, 0.0
+        if got < 1024:
+            # ★ 样本太小（如 avatars 的 302 只有 41 字节）时算出的「吞吐」
+            #   毫无意义：41B / 0.1s = 0.4KB/s，拿去算 60KB 的耗时会得到
+            #   十几万毫秒，把一个本来能用的 IP 推到排名最后。
+            #   这种情况与「无正文」同等对待，交给 _ASSUMED_MIN_KBPS 折算，
+            #   它们之间的相对顺序仍按 TTFB 排。
+            log.debug(
+                '[probe] %s %s status=%s 样本仅 %dB，吞吐不可测 TTFB=%.0fms',
+                host, sess.ip, status, got, ttfb_ms,
+            )
+            return ttfb_ms, 0.0
         wire = max(0.001, t_end - t_ttfb)
         kbps = (got / 1024.0) / wire
         log.debug(
@@ -2605,7 +2671,7 @@ def request(
     #   单次访问就会把 0→1→2 直接逆到剔除阀值，变成「一次失败就换 IP」，
     #   与「连续两次失败才换」的约定不符。
     noted_fail = False
-    for _ in range(3):
+    for attempt in range(1, 4):
         sess: _H2Session | None = None
         try:
             sess = pool.get(url_host, ech_bytes)
@@ -2636,10 +2702,15 @@ def request(
         except (OSError, ssl.SSLError, h2.exceptions.H2Error) as e:
             # 会话可能已坏，丢掉它，下一轮换一条
             last_err = e
+            bad_ip = sess.ip if sess is not None else '?'
             if sess is not None:
                 pool.discard(sess)
                 if not noted_fail:
                     _note_biz_fail(url_host, sess.ip)
                     noted_fail = True
+            log.debug(
+                '%s 第 %d/3 次尝试失败（%s: %s），已丢弃会话 ip=%s',
+                url_host, attempt, type(e).__name__, str(e)[:80], bad_ip,
+            )
             continue
     raise RuntimeError(f'{url_host} 请求失败（重试后仍失败）: {type(last_err).__name__}: {last_err}')
