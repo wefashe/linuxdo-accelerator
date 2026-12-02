@@ -913,7 +913,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 )
                 conn.send_data(stream_id, body, end_stream=True)
                 _queue_locked()
-            except h2.exceptions.H2Error:
+            except (h2.exceptions.H2Error, KeyError):
                 pass
 
     def _reset_stream(stream_id: int) -> None:
@@ -932,7 +932,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             try:
                 conn.reset_stream(stream_id)
                 _queue_locked()
-            except h2.exceptions.H2Error:
+            except (h2.exceptions.H2Error, KeyError):
                 pass
 
     def _send_body(stream_id: int, body: bytes) -> None:
@@ -954,7 +954,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     return
                 try:
                     window = conn.local_flow_control_window(stream_id)
-                except h2.exceptions.H2Error:
+                except (h2.exceptions.H2Error, KeyError):
                     # 流已被对端关闭/重置，再取窗口会抛错
                     return
                 if window > 0:
@@ -972,7 +972,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                                 end_stream=(pos + len(piece) >= total),
                             )
                             pos += len(piece)
-                    except h2.exceptions.H2Error:
+                    except (h2.exceptions.H2Error, KeyError):
                         return  # 流已被对端重置，没必要继续
                     _queue_locked()
                     continue
@@ -1004,7 +1004,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                             return sent
                         try:
                             window = conn.local_flow_control_window(stream_id)
-                        except h2.exceptions.H2Error:
+                        except (h2.exceptions.H2Error, KeyError):
                             return sent
                         if window > 0:
                             # 同 _send_body：整窗一次发完，只入队一次
@@ -1017,7 +1017,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                                     conn.send_data(stream_id, piece, end_stream=False)
                                     pos += len(piece)
                                     sent += len(piece)
-                            except h2.exceptions.H2Error:
+                            except (h2.exceptions.H2Error, KeyError):
                                 return sent
                             _queue_locked()
                             continue
@@ -1047,7 +1047,11 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         else:
                             conn.reset_stream(stream_id)
                         _queue_locked()
-                    except h2.exceptions.H2Error:
+                    # ★ KeyError：客户端提前断开时 h2 库已经把这条流从
+                    #   conn.streams 里删掉了，send_data / reset_stream 内部
+                    #   的 self.streams[stream_id] 就会抛 KeyError。
+                    #   这不是错误（对方已经不想要数据了），静默处理即可。
+                    except (h2.exceptions.H2Error, KeyError):
                         pass
         return sent
 
@@ -1135,7 +1139,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                         # 否则要等 body 发完再 END_STREAM，提前结束会截断响应。
                         end_stream=(not streaming and not resp.body),
                     )
-                except h2.exceptions.H2Error as e:
+                except (h2.exceptions.H2Error, KeyError) as e:
                     log.debug('[proxy] 发送响应头失败 stream=%s: %s', stream_id, e)
                     return
                 _queue_locked()
@@ -1161,7 +1165,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             _reset_stream(stream_id)
         except Exception as e:  # noqa: BLE001
             # 内部错误：浏览器已经拿到 500，控制台不需要再喷异常细节
-            log.debug('处理请求时出现意外错误：%s', e, exc_info=True)
+            log.debug('处理请求时出现意外错误：%s: %s', type(e).__name__, e, exc_info=True)
             _send_simple(stream_id, 500, '内部错误')
 
     # ★ 池不再在这里固定：每个请求按域名选池（见 _pool_for）。
@@ -1203,13 +1207,13 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                                 )
                                 try:
                                     conn.reset_stream(ev.stream_id)
-                                except h2.exceptions.H2Error:
+                                except (h2.exceptions.H2Error, KeyError):
                                     pass
                         try:
                             conn.acknowledge_received_data(
                                 ev.flow_controlled_length, ev.stream_id
                             )
-                        except h2.exceptions.H2Error:
+                        except (h2.exceptions.H2Error, KeyError):
                             pass
                     elif isinstance(ev, h2.events.StreamEnded):
                         st = streams.pop(ev.stream_id, None)
@@ -1232,6 +1236,8 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
         # 浏览器发了畸形帧 / 流状态错乱：记下来并优雅结束，
         # 不让一个协议错误把整条连接上所有未完成流一起打断
         # （否则浏览器会报 net::ERR_CONNECTION_CLOSED）。
+        # ★ 这里**不**加 KeyError：连接级循环不该出现它，
+        #   真出现就是代码 bug，应该报出来而不是静默吞掉。
         log.debug('[proxy] h2 协议错误，连接结束: %s', e)
     except (OSError, ssl.SSLError) as e:
         log.debug('[proxy] h2 连接结束: %s', e)
@@ -1348,7 +1354,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         # 兵底：请求线程里任何未预料异常都不应该把 traceback 喷到用户面前，
         # 连一行 error 也不给——浏览器端已经有响应，用户看不到任何影响。
         # 完整堆栈只进文件。
-        log.debug('处理请求时出现意外错误：%s', e, exc_info=True)
+        log.debug('处理请求时出现意外错误：%s: %s', type(e).__name__, e, exc_info=True)
     finally:
         try:
             tls.close()

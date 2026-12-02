@@ -1517,7 +1517,7 @@ class _H2Session:
                     p.done.set()
                     try:
                         self.conn.reset_stream(ev.stream_id)
-                    except h2.exceptions.H2Error:
+                    except (h2.exceptions.H2Error, KeyError):
                         pass
                     self._acknowledge(ev.flow_controlled_length, ev.stream_id)
                 elif p.stream:
@@ -1562,7 +1562,7 @@ class _H2Session:
             return
         try:
             self.conn.acknowledge_received_data(n, sid)
-        except h2.exceptions.H2Error:
+        except (h2.exceptions.H2Error, KeyError):
             pass
 
     def _ack_data(self, pending: _Pending, sid: int, n: int) -> None:
@@ -1658,7 +1658,7 @@ class _H2Session:
                     raise ConnectionError('连接已关闭')
                 try:
                     window = self.conn.local_flow_control_window(sid)
-                except h2.exceptions.H2Error as e:
+                except (h2.exceptions.H2Error, KeyError) as e:
                     raise ConnectionError(f'取发送窗口失败: {e}') from None
                 if window > 0:
                     size = min(window, self.conn.max_outbound_frame_size)
@@ -1734,7 +1734,7 @@ class _H2Session:
                     self._pending.pop(sid, None)
                     try:
                         self.conn.reset_stream(sid)
-                    except h2.exceptions.H2Error:
+                    except (h2.exceptions.H2Error, KeyError):
                         pass
                 raise
 
@@ -1748,7 +1748,7 @@ class _H2Session:
                     self._pending.pop(sid, None)
                     try:
                         self.conn.reset_stream(sid)
-                    except h2.exceptions.H2Error:
+                    except (h2.exceptions.H2Error, KeyError):
                         pass
                 raise TimeoutError(f'上游响应超时（{timeout}s）')
             if pending.error is not None:
@@ -1911,7 +1911,7 @@ class _H2Session:
                     self._pending.pop(sid, None)
                     try:
                         self.conn.reset_stream(sid)
-                    except h2.exceptions.H2Error:
+                    except (h2.exceptions.H2Error, KeyError):
                         pass
 
 
@@ -2071,6 +2071,7 @@ class _H2Pool:
         early_stop: float | None = None,
         usable=None,
         first_usable: bool = False,
+        probe_timeout: float | None = None,
     ) -> tuple[list[tuple[float, str, _H2Session]], dict[str, int]]:
         '''并发探测一组候选，返回 ((score, ip, 会话) 列表, 失败原因统计)。
 
@@ -2164,7 +2165,9 @@ class _H2Pool:
         pool = ThreadPoolExecutor(max_workers=min(len(cands), 32))
         futs = [pool.submit(work, ip) for ip in cands]
         # 硬上限：建连(tcp_connect_timeout)+预检(probe_timeout) 的最坏叠加再加余量
-        hard_cap = self.cfg.probe_timeout + 2.0
+        hard_cap = (
+            self.cfg.probe_timeout if probe_timeout is None else probe_timeout
+        ) + 2.0
         first_at: float | None = None
         try:
             while True:
@@ -2216,6 +2219,7 @@ class _H2Pool:
     def _pick_fastest(
         self, host: str, ips: list[str], ech_bytes: bytes | None,
         limit: int | None = None, first_usable: bool = False,
+        probe_timeout: float | None = None,
     ) -> tuple[tuple[float, str, _H2Session] | None, dict[str, int]]:
         '''从候选里挑真实速度最快的一个。
 
@@ -2250,7 +2254,7 @@ class _H2Pool:
         kbps_of: dict[str, float] = {}
 
         def measure(h: str, sess: _H2Session) -> float:
-            ttfb_ms, kbps = self._probe(h, sess)
+            ttfb_ms, kbps = self._probe(h, sess, probe_timeout)
             kbps_of[sess.ip] = kbps
             # ★ kbps == 0 表示探测请求没有正文（301 / 204 等），量不出吞吐。
             #   绝不能按「0 成本」算：不服务该 host 的 IP 会回 301 + 空 body，
@@ -2284,6 +2288,7 @@ class _H2Pool:
                 else (lambda sc, ip: kbps_of.get(ip, 0.0) > 0)
             ),
             first_usable=first_usable,
+            probe_timeout=probe_timeout,
         )
         if not found:
             log.debug('[pick] %s 无任何候选通过吞吐预检', host)
@@ -2605,6 +2610,11 @@ class _H2Pool:
                 t_pick = time.time()
                 picked, pick_fails = self._pick_fastest(
                     host, ips, ech_bytes, limit=probe_limit, first_usable=True,
+                    # ★ 第 2 轮是兜底：第 1 轮已用 2s 快速筛过一遍，
+                    #   剩下这些如果也是慢响应，值得多等一会儿。
+                    #   实测 140.82.112.3 的成功耗时 1.96~2.27s，
+                    #   2.0s 只够盖住其中一半，4.0s 能盖全。
+                    probe_timeout=4.0 if round_no == 1 else None,
                 )
                 if picked is None:
                     # ★ 第 1 轮失败但还有没试过的候选：直接进第 2 轮。
@@ -2705,7 +2715,9 @@ class _H2Pool:
             f'{host} 两轮候选均未建立可用会话: {type(last).__name__}: {last}'
         )
 
-    def _probe(self, host: str, sess: _H2Session) -> tuple[float, float]:
+    def _probe(
+        self, host: str, sess: _H2Session, timeout: float | None = None,
+    ) -> tuple[float, float]:
         '''发一个小范围 GET，确认该 IP 在服务这个域名，并量出真实吞吐。
 
         返回 (TTFB毫秒, 首块吞吐KB/s)；判失败则抛异常。
@@ -2727,10 +2739,13 @@ class _H2Pool:
         '''
         sample = 65536
         t0 = time.time()
+        # ★ timeout 可覆盖全局值：第 2 轮（兜底）需要更长耐心
+        #   （实测 140.82.112.3 的成功耗时 1.96~2.27s，正好卡在 2.0s 边界）
+        tmo = self.cfg.probe_timeout if timeout is None else timeout
         resp = sess.request(
             host, '/', 'GET',
             {'range': 'bytes=0-%d' % (sample - 1)}, None,
-            timeout=self.cfg.probe_timeout, stream=True,
+            timeout=tmo, stream=True,
         )
         status = resp.status
         if status == 400 or status >= 500:
