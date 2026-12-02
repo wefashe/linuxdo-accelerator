@@ -113,7 +113,8 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
         except (OSError, ValueError, TypeError) as e:
             # 文件在但内容坏了：继续用会让后续签名和系统信任库对不上，
             # 只能重新生成一套（用户需要重新安装 CA）。
-            log.warning('原有根证书不可用（%s），将重新生成一套', e)
+            # 技术细节（异常类型与原因）只进文件：用户既看不懂也做不了什么
+            log.debug('原有根证书不可用（%s），将重新生成一套', e)
             # 旧 CA 换了之后，它签发的服务器证书也失效，删掉域名指纹强制重签
             try:
                 (cert_dir / SERVER_STAMP).unlink()
@@ -280,19 +281,21 @@ def is_ca_trusted(cert_dir: Path) -> bool:
 def install_ca(cert_dir: Path) -> bool:
     '''把根 CA 装进系统信任库（需管理员）。已装则直接返回 True。
 
-    注意：“已安装”和“本次新装”都用 INFO 输出。
-    因为这属于用户关心的状态——以前“已装就跳过”是用 DEBUG，
-    结果控制台永远看不到任何证书相关日志，用户不知道证书到底好没好。
+    两条成功日志都用 DEBUG：证书处于正常状态是预期结果，不需要每次启动
+    都在控制台报告一遍。真正需要用户感知的失败用 log.error。
+    想确认证书状态请看 --status（会显示“根证书可信”）。
     '''
     cert_path, _ = ensure_ca(cert_dir)
     if is_ca_trusted(cert_dir):
-        log.info('根证书已就绪（已在系统「受信任的根证书」中）')
+        log.debug('根证书已就绪（已在系统「受信任的根证书」中）')
         return True
     rc, out = _run_certutil(['-addstore', '-f', 'Root', str(cert_path)])
     if rc != 0:
-        log.error('安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        # rc 与 certutil 原文只进文件；对用户只说“没能完成设置”
+        # （具体提示由调用方给，见 toggle.start / cli.cmd_ca）
+        log.debug('安装根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
         return False
-    log.info('根证书已写入系统信任库')
+    log.debug('根证书已写入系统信任库')
     return True
 
 
@@ -305,7 +308,7 @@ def uninstall_ca(cert_dir: Path) -> bool:
         return True
     rc, out = _run_certutil(['-delstore', 'Root', thumb])
     if rc != 0:
-        log.error('删除根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
+        log.debug('删除根 CA 失败（rc=%s）：%s', rc, out.strip()[:500])
         return False
-    log.info('根 CA 已从系统信任库删除')
+    log.debug('根 CA 已从系统信任库删除')
     return True

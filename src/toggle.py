@@ -251,7 +251,7 @@ def start(cfg: config.Config) -> int:
 
     if not ca.install_ca(cert_dir):
         config.milestone(4, 7, '根证书', ok=False)
-        notice.error('无法把根证书写入系统信任库。\n\n请确认已允许管理员权限后重试。')
+        notice.error('系统设置未完成。\n\n请确认已允许管理员权限后重试。')
         return 1
     config.milestone(4, 7, '根证书', ok=True)
 
@@ -260,7 +260,7 @@ def start(cfg: config.Config) -> int:
         # msg 是底层原因（如“需要管理员权限”），对用户太术语，换成能操作的提示
         config.milestone(5, 7, 'hosts', ok=False,
                          domains=len(cfg.proxy_domains), reason=msg)
-        log.error('接管域名失败：%s', msg)
+        log.debug('接管域名失败：%s', msg)
         notice.error('无法完成设置，请以管理员身份运行后重试。')
         return 1
     config.milestone(5, 7, 'hosts', ok=True,
@@ -277,7 +277,7 @@ def start(cfg: config.Config) -> int:
         try:
             _cleanup()
         except Exception as e:  # noqa: BLE001
-            log.error('停止时清理失败：%s', e)
+            log.debug('停止时清理失败：%s', e, exc_info=True)
         os._exit(0)
 
     ctrl = instance.serve_control(cfg, on_stop)
@@ -325,9 +325,10 @@ def start(cfg: config.Config) -> int:
                 '请先关闭它们的「系统加速」功能后重试。'
             )
         else:
-            # 异常类名/原始错误只进日志，弹窗给一句人能看懂的话
-            log.error('代理启动失败：%s: %s', type(e).__name__, e)
-            notice.error('启动失败。详细信息已写入日志文件。')
+            # 异常类名/原始错误只进日志；弹窗只给用户可操作的下一步。
+            # 不提“日志文件”：普通用户不知道它在哪，也不会去看。
+            log.debug('代理启动失败：%s: %s', type(e).__name__, e)
+            notice.error('启动失败，请重新运行一次。\n\n若反复失败，可重启电脑后再试。')
         return 1
     finally:
         _cleanup()
@@ -384,7 +385,7 @@ def uninstall(cfg: config.Config) -> int:
     # 撤 hosts 和删证书都需要管理员，否则会默默失败、用户以为已还原
     if not elevate.is_admin():
         if not elevate.relaunch_as_admin(['--uninstall']):
-            notice.error('一键还原需要管理员权限（修改系统设置 + 删除根证书）。\n\n已取消。')
+            notice.error('一键还原需要管理员权限（会修改系统设置）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
 
@@ -394,7 +395,7 @@ def uninstall(cfg: config.Config) -> int:
     cert_dir = config.data_dir() / 'certs'
     ok = ca.uninstall_ca(cert_dir)
     if ok:
-        notice.info('已彻底还原\n\n程序已停止、网络设置已恢复、根证书已移除。')
+        notice.info('已彻底还原\n\n程序已停止，系统设置已恢复。')
     else:
         notice.error(
         '根证书卸载失败，请手动从「受信任的根证书颁发机构」中删除 LinuxDo Accelerator Local CA。'
@@ -462,7 +463,7 @@ def toggle(cfg: config.Config) -> int:
             log.debug('决策：终端（开发）场景 —— 子进程只写文件，由本窗口转发显示，offset=%s', start_offset)
             if not elevate.relaunch_as_admin(['--quiet']):
                 log.debug('决策：用户取消了管理员授权（终端场景）')
-                notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
+                notice.error('开启加速需要管理员权限（会修改系统设置）。\n\n已取消。')
                 return 1
             log.debug('决策：管理员子进程已启动，开始转发它的日志')
             return _tail_and_wait(cfg, start_offset)
@@ -471,7 +472,7 @@ def toggle(cfg: config.Config) -> int:
         log.debug('决策：双击启动 —— 交给提权后的子进程自己开日志窗口')
         if not elevate.relaunch_as_admin([]):
             log.debug('决策：用户取消了管理员授权（双击场景）')
-            notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
+            notice.error('开启加速需要管理员权限（会修改系统设置）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
     log.debug('决策：已是管理员 —— 直接启动加速')
@@ -487,7 +488,7 @@ def show_status(cfg: config.Config) -> int:
         [
             f'代理运行中：{"是" if running else "否"}',
             f'hosts 已接管：{"是" if dirty else "否"}',
-            f'根证书已信任：{"是" if trusted else "否"}',
+            f'系统设置：{"已就绪" if trusted else "未就绪"}',
             f'监听地址：{cfg.listen_host}:{cfg.listen_port}',
             f'日志文件：{config.log_dir() / "accelerator.log"}',
         ]

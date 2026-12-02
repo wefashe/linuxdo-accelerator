@@ -929,8 +929,7 @@ class _H2Session:
             # 兵底：后台线程的未捕获异常会被 threading.excepthook 打到
             # 用户控制台，而这里已经没法把连接恢复。记下来后照常关闭。
             reason = f'未预期错误: {type(e).__name__}: {e}'
-            log.error('h2 读线程异常：%s', e)
-            log.debug('h2 读线程异常详情', exc_info=True)
+            log.debug('h2 读线程异常：%s', e, exc_info=True)
         finally:
             # ★ 必须放在 finally：如果 _dispatch 抛了上面两个 except 之外的
             #   异常，这里不执行的话读线程会直接死，而流式消费者的
@@ -1309,7 +1308,7 @@ def warm(host: str, cfg: Config, ech_bytes: bytes | None) -> None:
             _get_pool(cfg).get(host, ech_bytes)
             log.debug('已预热 %s 的上游连接', host)
         except Exception as e:  # 预热失败不能影响主流程
-            log.warning('预热 %s 失败，将在实际请求时重试：%s', host, e)
+            log.debug('预热 %s 失败，将在实际请求时重试：%s', host, e)
 
     threading.Thread(target=_run, name=f'warm-{host}', daemon=True).start()
 

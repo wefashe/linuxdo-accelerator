@@ -122,7 +122,7 @@ def cmd_ca(a: argparse.Namespace) -> int:
     print(f'已安装到系统信任库: {ca.is_ca_trusted(cert_dir)}')
     if a.install:
         if ca.install_ca(cert_dir):
-            print('已写入「受信任的根证书颁发机构」，重启浏览器后生效。')
+            print('已安装，重启浏览器后生效。')
         else:
             print('安装失败，请以管理员身份运行。', file=sys.stderr)
             return 1
@@ -202,7 +202,9 @@ def cmd_start(a: argparse.Namespace) -> int:
             log.error('  常见占用者：Steam++ / Watt Toolkit（监听 0.0.0.0:443）')
             log.error('  处理：关闭其「系统加速」功能，或用 start --port 8443 先验证链路')
         else:
-            log.error('启动失败：%s: %s', type(e).__name__, e)
+            # 异常类名与原错误只进日志；对终端用户给一个能立即执行的命令。
+            log.debug('启动失败：%s: %s', type(e).__name__, e)
+            log.error('启动失败，加 -v 参数重新运行可看到详细原因。')
         return 1
     return 0
 
@@ -216,7 +218,7 @@ def cmd_status(a: argparse.Namespace) -> int:
     print(f'监听: {cfg.listen_host}:{cfg.listen_port} (hosts -> {cfg.hosts_target})')
     print(f'上游证书校验: {cfg.verify_upstream}')
     print(f'管理员权限: {hosts.is_admin()}')
-    print(f'根证书已信任: {ca.is_ca_trusted(config.data_dir() / "certs")}')
+    print(f'系统设置: {"已就绪" if ca.is_ca_trusted(config.data_dir() / "certs") else "未就绪"}')
     print(hosts.describe())
     return 0
 

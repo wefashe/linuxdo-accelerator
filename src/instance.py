@@ -116,7 +116,8 @@ def acquire() -> bool:
 
         if not handle:
             # 创建失败（句柄为 NULL）：放行，但不假装自己拿到了锁
-            log.warning(
+            # 技术细节（GetLastError 码）只进文件，用户看不懂也做不了什么
+            log.debug(
                 '创建单实例互斥体失败（GetLastError=%s），本次不做互斥保护',
                 kernel32.GetLastError(),
             )
@@ -127,7 +128,7 @@ def acquire() -> bool:
         return True
     except (AttributeError, OSError) as e:
         # 拿不到锁不该让程序完全不能用：放行，但留下记录
-        log.warning('单实例锁不可用（%s），本次不做互斥保护', e)
+        log.debug('单实例锁不可用（%s），本次不做互斥保护', e)
         return True
 
 
@@ -201,7 +202,7 @@ def serve_control(cfg: config.Config, on_stop):
     try:
         _token_path().write_text(token, 'utf-8')
     except OSError as e:
-        log.warning('写入控制令牌失败: %s', e)
+        log.debug('写入控制令牌失败: %s', e)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     # SO_REUSEADDR：避免上一实例刚退出时端口还在 TIME_WAIT，
@@ -219,13 +220,14 @@ def serve_control(cfg: config.Config, on_stop):
             log.debug('控制端口 %s 被占用，改用 %s', cfg.control_port, port)
         except OSError as e:
             srv.close()
-            log.error('无法绑定任何控制端口: %s', e)
+            # 失败原因（OSError）进文件；用户侧提示由 cli 统一给出
+            log.debug('无法绑定任何控制端口: %s', e)
             return None
 
     try:
         _port_path().write_text(str(port), 'utf-8')
     except OSError as e:
-        log.warning('写入控制端口失败: %s', e)
+        log.debug('写入控制端口失败: %s', e)
 
     # backlog 取小值就够：正常情况只会有一个客户端来发“停止”
     srv.listen(8)

@@ -91,9 +91,10 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
         # ShellExecuteW 返回 > 32 表示成功（这是 Win32 历史上的惯例：
         # 小数值都是错误码，比如 5 = 拒绝访问，1223 = 用户点了“取消”）
         if rc <= 32:
-            log.error('提权未发起，ShellExecuteW 返回 %s（5=拒绝访问，1223=用户取消）', rc)
+            # Win32 错误码只进文件；用户侧提示由调用方给（“已取消”/“需要管理员权限”）
+            log.debug('提权未发起，ShellExecuteW 返回 %s（5=拒绝访问，1223=用户取消）', rc)
             return False
         return True
     except (AttributeError, OSError) as e:
-        log.error('提权失败: %s', e)
+        log.debug('提权失败: %s', e)
         return False

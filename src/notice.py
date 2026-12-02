@@ -116,9 +116,18 @@ def _disable_quick_edit() -> None:
     ★ ENABLE_QUICK_EDIT_MODE 是**输入**模式位（GetConsoleMode /
       SetConsoleMode 对输入句柄用），拿输出句柄设置是无效的；
       所以这里开 CONIN$，而不是 GetStdHandle(STD_OUTPUT_HANDLE)。
+
+    ★ 为什么连 ENABLE_MOUSE_INPUT 也一起清：
+      鼠标滚轮本质上也是一条鼠标事件。MOUSE_INPUT 开着时，conhost 会把
+      它转成 MOUSE_EVENT 记录丢进输入缓冲区——而本程序从不读输入，
+      这些事件就直接被丢弃，**滚轮因此失效**（缓冲区里有 9000 行也翻不动）。
+      QuickEdit 开着时之所以能滚，是因为 conhost 的快速编辑逻辑先接管了
+      鼠标。清掉 MOUSE_INPUT 后，滚轮重新归 conhost 自己处理，
+      日志窗口就能用滚轮上下翻看了。
     '''
     ENABLE_QUICK_EDIT_MODE = 0x0040
     ENABLE_EXTENDED_FLAGS = 0x0080
+    ENABLE_MOUSE_INPUT = 0x0010
     GENERIC_READ = 0x80000000
     GENERIC_WRITE = 0x40000000
     FILE_SHARE_READ = 0x00000001
@@ -155,14 +164,21 @@ def _disable_quick_edit() -> None:
                 log.debug('quickedit: 读不到控制台输入模式（err=%s），本次不关快速编辑',
                           ctypes.get_last_error())
                 return
-            new_mode = (mode.value | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+            new_mode = (
+                (mode.value | ENABLE_EXTENDED_FLAGS)
+                & ~ENABLE_QUICK_EDIT_MODE
+                & ~ENABLE_MOUSE_INPUT
+            )
             ok = bool(k32.SetConsoleMode(handle, new_mode))
             log.debug(
-                'quickedit: %s（拖选不会再冻结日志） 模式 0x%X -> 0x%X 原QE=%s 现QE=%s 句柄=0x%X%s',
+                'quickedit: %s（拖选不会再冻结日志，滚轮可上下翻） '
+                '模式 0x%X -> 0x%X 原QE=%s 现QE=%s 原鼠标输入=%s 现鼠标输入=%s 句柄=0x%X%s',
                 '已关闭快速编辑' if ok else '关闭快速编辑失败',
                 mode.value, new_mode,
                 bool(mode.value & ENABLE_QUICK_EDIT_MODE),
                 bool(new_mode & ENABLE_QUICK_EDIT_MODE),
+                bool(mode.value & ENABLE_MOUSE_INPUT),
+                bool(new_mode & ENABLE_MOUSE_INPUT),
                 handle,
                 '' if ok else ' err=%s' % ctypes.get_last_error(),
             )

@@ -107,7 +107,7 @@ def register_ctrl_handler(on_event) -> bool:
             try:
                 return 1 if on_event(event) else 0
             except Exception as e:  # 回调里绝不能把异常抛回 C 代码
-                log.error('控制台事件处理出错: %s', e)
+                log.debug('控制台事件处理出错: %s', e)
                 return 1
 
         handler = callback_type(_dispatch)
@@ -871,21 +871,24 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             if streaming:
                 sent = _send_stream(stream_id, resp.body_iter)
                 if not cl.isdigit() and sent:
-                    # chunked / 畸形 content-length：等 body 发完才知道真实大小，补一行
-                    log.info('    ↳ 实际传输 %s', _human_size(sent))
+                    # chunked / 畸形 content-length：等 body 发完才知道真实大小，补一行。
+                    # 缩进 6 空格：与「[200] 」前缀等宽，正好对齐到路径列。
+                    log.info('      ↳ 实际传输 %s', _human_size(sent))
             elif resp.body:
                 _send_body(stream_id, resp.body)
 
         except (RuntimeError, OSError, ssl.SSLError) as e:
+            # 列结构与成功行保持一致（耗时、大小两列用 - 占位），
+            # 否则失败行与上面那些 [200] 行会对不齐，一排看下去很跳。
             log.error(
-                '[ERR] %-4s %-30s %s（%s）',
-                method, _short(path), _short_error(e), host,
+                '[ERR] %-4s %-30s %8s  %10s  %s（%s）',
+                method, _short(path), '-', '-', _short_error(e), host,
             )
             log.debug('错误详情：%s: %s', type(e).__name__, e)
             _send_simple(stream_id, 502, f'{type(e).__name__}: {e}')
         except Exception as e:  # noqa: BLE001
-            log.error('处理请求时出现意外错误：%s', e)
-            log.debug('意外错误详情', exc_info=True)
+            # 内部错误：浏览器已经拿到 500，控制台不需要再喷异常细节
+            log.debug('处理请求时出现意外错误：%s', e, exc_info=True)
             _send_simple(stream_id, 500, '内部错误')
 
     # ★ 池不再在这里固定：每个请求按域名选池（见 _pool_for）。
@@ -921,7 +924,7 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                                 # 异常大的上传：丢弃这个流，但仍要 ack，
                                 # 否则流控窗口不释放，后面的请求会卡死。
                                 streams.pop(ev.stream_id, None)
-                                log.warning(
+                                log.debug(
                                     '请求体超过上限 %d 字节，已拒绝 stream=%s',
                                     MAX_H2_BODY, ev.stream_id,
                                 )
@@ -1000,7 +1003,9 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         if any(k in msg for k in ('UNEXPECTED_EOF', 'ConnectionReset', 'ConnectionAborted', 'timed out')):
             log.debug('TLS 握手未完成（客户端 %s:%s）: %s', peer[0], peer[1], e)
         else:
-            log.warning('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
+            # 真正的 TLS 错误（协议不匹配、证书问题）→ 同样只进文件：
+            # 客户端 IP:端口和异常文本对用户无意义，且这类错误通常是对方客户端的问题
+            log.debug('TLS 握手失败（客户端 %s:%s）: %s', peer[0], peer[1], e)
         conn.close()
         return
     log.debug('客户端已连接 %s:%s (ALPN=%s)', peer[0], peer[1], tls.selected_alpn_protocol())
@@ -1011,8 +1016,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         try:
             _serve_h2(tls, cfg, provider)
         except Exception as e:  # noqa: BLE001
-            log.error('h2 连接处理异常：%s', e)
-            log.debug('h2 异常详情', exc_info=True)
+            log.debug('h2 连接处理异常：%s', e, exc_info=True)
         finally:
             try:
                 tls.close()
@@ -1028,7 +1032,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 break
             host = req.host
             if not host or not cfg.matches(host):
-                log.warning('域名 %s 不在接管列表 %s，返回 421', host or '(空)', cfg.proxy_domains)
+                log.debug('域名 %s 不在接管列表，返回 421', host or '(空)')
                 _error(tls, 421, 'Misdirected Request', f'本代理只接管: {", ".join(cfg.proxy_domains)}')
                 break
             fwd = {k: v for k, v in req.headers if k.lower() not in HOP_BY_HOP and k.lower() != 'host'}
@@ -1054,9 +1058,10 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 )
                 log.debug('    ↑ IP=%s ECH=%s 原始字节=%d Host=%s', ip, '是' if acc else '否', len(resp.body), host)
             except (RuntimeError, OSError, ssl.SSLError) as e:
+                # 列结构与成功行保持一致（耗时、大小两列用 - 占位），见 h2 路径同处说明
                 log.error(
-                    '[ERR] %-4s %-30s %s（%s）',
-                    req.method, _short(req.target), _short_error(e), host,
+                    '[ERR] %-4s %-30s %8s  %10s  %s（%s）',
+                    req.method, _short(req.target), '-', '-', _short_error(e), host,
                 )
                 log.debug('错误详情：%s: %s', type(e).__name__, e)
                 _error(tls, 502, 'Bad Gateway', f'{type(e).__name__}: {e}')
@@ -1067,9 +1072,9 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
         log.debug('连接结束 %s:%s: %s', peer[0], peer[1], e)
     except Exception as e:
         # 兵底：请求线程里任何未预料异常都不应该把 traceback 喷到用户面前，
-        # 控制台一行，完整堆栈只进文件
-        log.error('处理请求时出现意外错误：%s', e)
-        log.debug('意外错误详情', exc_info=True)
+        # 连一行 error 也不给——浏览器端已经有响应，用户看不到任何影响。
+        # 完整堆栈只进文件。
+        log.debug('处理请求时出现意外错误：%s', e, exc_info=True)
     finally:
         try:
             tls.close()
@@ -1210,7 +1215,7 @@ def serve(
                 try:
                     on_close()
                 except Exception as e:  # noqa: BLE001
-                    log.error('关闭时清理失败：%s', e)
+                    log.debug('关闭时清理失败：%s', e, exc_info=True)
 
             # 清理完成后再让主线程退出
             stopping.set()
