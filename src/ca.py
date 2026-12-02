@@ -69,10 +69,15 @@ SERVER_STAMP = '.server-domains'
 
 
 def _now() -> dt.datetime:
+    '''统一取 UTC 时间（证书里的时间字段按 UTC 解释）。'''
     return dt.datetime.now(dt.UTC)
 
 
 def _write_key(path: Path, key: ec.EllipticCurvePrivateKey) -> None:
+    '''把私钥以 PEM 写入磁盘。'''
+    # 不加密（NoEncryption）：程序要在无人值守启动时自己读私钥，
+    # 给它再加密码就得把密码也存下来，等于把保护换成另一种明文。
+    # 真正的保护是：私钥只放本机用户目录、目录权限 + 不要外传（见模块导读）。
     path.write_bytes(
         key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -120,12 +125,18 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
         .issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
+        # 起始时间往前推一天：防止用户机器时钟比签发时刻慢几分钟，
+        # 否则浏览器会判「证书尚未生效」。
         .not_valid_before(_now() - dt.timedelta(days=1))
         .not_valid_after(_now() + dt.timedelta(days=VALID_DAYS))
+        # path_length=0：本 CA 只能签叶子证书，不能再签出下级 CA，
+        # 把它的权限限到最小。
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
+                # key_cert_sign：CA 必须能签证书；其余用途全部关掉，
+                # 避免这张证书还能被拿去当服务器证书用。
                 key_cert_sign=True,
                 crl_sign=True,
                 content_commitment=False,
@@ -183,7 +194,9 @@ def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None
         .not_valid_before(_now() - dt.timedelta(days=1))
         .not_valid_after(_now() + dt.timedelta(days=VALID_DAYS))
         .add_extension(x509.SubjectAlternativeName(san), critical=False)
+        # ca=False：叶子证书，不能再签其他证书。
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        # SERVER_AUTH：只用于“服务器身份”，再次防止被拿去当 CA 用。
         .add_extension(
             x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
         )
@@ -226,6 +239,10 @@ def _ca_thumbprint(cert_dir: Path) -> tuple[Path, str]:
     '''返回 (CA 证书路径, SHA-1 指纹)。certutil 按指纹查找最可靠。'''
     cert_path, _ = ensure_ca(cert_dir)
     cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    # 这里的 SHA-1 **不是用来签名**，而是当“证书库里的索引键”：
+    # Windows 证书库的 thumbprint 就是 SHA-1，certutil -store Root <thumb>
+    # 只认这个值。安全审计看到它不必惊慌：证书本身的签名在 ensure_ca 里
+    # 用的是 SHA-256，本行只影响“怎么把证书从库里找出来”。
     return cert_path, cert.fingerprint(hashes.SHA1()).hex()
 
 

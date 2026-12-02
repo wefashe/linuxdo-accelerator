@@ -385,6 +385,15 @@ def ech_effective(tls: ssl.SSLSocket, host: str) -> bool:
 
 
 def _read_until(sock: ssl.SSLSocket, sep: bytes, limit: int = 1 << 20) -> tuple[bytes, bytes]:
+    '''一直读到 sep 出现，返回 (sep 之前的内容, sep 之后的剩余)。
+
+    ★ 两个隐含契约：
+      ① 返回的 rest 是「已经读进来但还没用的字节」，必须交给下一层，
+         否则 keep-alive 上的后续响应会丢头。
+      ② 连接提前关闭时不会抛错，而是返回已读到的部分——调用方要自己
+         判断内容是否完整。
+    limit（默认 1MB）是硬上限：防止异常/恶意上游发个几百 MB 的头把内存吃光。
+    '''
     buf = b''
     while sep not in buf:
         chunk = sock.recv(4096)
@@ -398,6 +407,13 @@ def _read_until(sock: ssl.SSLSocket, sep: bytes, limit: int = 1 << 20) -> tuple[
 
 
 def _read_exact(sock: ssl.SSLSocket, rest: bytes, n: int) -> bytes:
+    '''凑够 n 字节并返回它们。
+
+    rest 是调用方手里已有的字节（通常带着上一段未消费的尾巴），
+    先把它们算进去才不会重复读。
+    ★ 连接提前关闭时返回的是**不足 n 的短数据**，不抛异常——调用方必须
+      自己比对长度（否则会把截断的内容当完整响应转发出去）。
+    '''
     buf = rest
     while len(buf) < n:
         chunk = sock.recv(min(65536, n - len(buf)))
@@ -447,6 +463,11 @@ def _decode_body(body: bytes, encoding: str | None) -> bytes | None:
 
 
 def _header_val(headers: list[tuple[str, str]], name: str) -> str | None:
+    '''按名字取头（不区分大小写）。
+
+    HTTP 头名本来就是大小写不敏感的（Content-Length 与 content-length 等价），
+    所以两边都转小写再比，不能直接用 ==。
+    '''
     low = name.lower()
     for k, v in headers:
         if k.lower() == low:
@@ -463,8 +484,15 @@ def _request_h1(
     headers: dict[str, str] | None,
     body: bytes | None,
 ) -> UpstreamResponse:
-    '''HTTP/1.1 请求路径（回退用）。'''
+    '''HTTP/1.1 请求路径（回退用）。
+
+    什么时候会走到这里：h2 会话建不起来或已不可用（上游不支持 h2、
+    或会话被对端关了）。正常的 CF 站点走 h2，这条路只当备胎，
+    所以 connection 固定写 close（用完就丢，不复用）。
+    '''
     try:
+        # 指纹头：utls 按 chrome 指纹算出的默认请求头（含顺序）。
+        # 用它们可以让 HTTP 层的头也像真 Chrome，而不是只有 TLS 指纹像。
         fp_headers = ctx.http_header_for_fingerprint()
     except (AttributeError, OSError):
         fp_headers = {}
@@ -1177,6 +1205,11 @@ class _H2Pool:
             return self._new_locks.setdefault(host, threading.Lock())
 
     def _pick_locked(self, host: str) -> _H2Session | None:
+        '''选一条能用的会话（调用时须持 self._lock），顺手回收空闲的。
+
+        返回 None 表示当前没有可复用会话，调用方应该去新建。
+        选择策略：在可用会话里挑 inflight 最小的，把负载摊平。
+        '''
         lst = self._sessions.get(host) or []
         kept: list[_H2Session] = []
         expired: list[_H2Session] = []
@@ -1209,6 +1242,11 @@ class _H2Pool:
         return _H2Session(host, tls, ip, ctx, ech_ok)
 
     def get(self, host: str, ech_bytes: bytes | None) -> _H2Session:
+        '''取一条可用的 h2 会话；没有就（单飞）新建一条。
+
+        流程：先试现有会话 → 没有则拿 per-host 锁 → 锁内再试一次
+        （双检，避免等锁期间别人已经建好）→ 仍然没有才真的握手。
+        '''
         with self._lock:
             sess = self._pick_locked(host)
             if sess is not None:

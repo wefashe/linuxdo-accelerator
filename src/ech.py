@@ -156,6 +156,9 @@ def _parse_contents(version: int, body: bytes) -> EchConfig:
     off += 1
 
     # ⑥ ★ 最关键的一项：外层伪装的域名
+    # 这里刻意**不**校验 name_len 是否超出剩余字节：切片会自然截断，
+    # 得到的是不完整的域名，上层拿它去握手会立刻失败（错得很明显）；
+    # 比在这里抛异常、把整条配置丢掉（程序会“以为该域不用 ECH”）更容易定位。
     name_len = body[off]
     public_name = body[off + 1 : off + 1 + name_len].decode('ascii', 'replace')
 

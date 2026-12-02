@@ -44,7 +44,9 @@ END = '# <<< LinuxDo加速器 END <<<'
 
 
 def hosts_path() -> Path:
+    '''hosts 文件的真实路径。'''
     if os.name == 'nt':
+        # 不硬编码 C:\Windows：系统盘不一定是 C 盘，以环境变量为准。
         root = os.environ.get('SystemRoot', r'C:\Windows')
         return Path(root) / 'System32' / 'drivers' / 'etc' / 'hosts'
     return Path('/etc/hosts')
@@ -72,6 +74,8 @@ def current_block(lines: list[str]) -> list[str]:
     if BEGIN not in lines or END not in lines:
         return []
     i, j = lines.index(BEGIN), lines.index(END)
+    # 只有 BEGIN 在 END 之前才算合法块。顺序颠倒说明文件被人手工改过，
+    # 这时当“没有块”处理，宁可当成不存在，也不要按错位的下标去截取。
     return lines[i + 1 : j] if i < j else []
 
 
@@ -82,6 +86,13 @@ def has_block() -> bool:
 
 
 def strip_block(lines: list[str]) -> list[str]:
+    '''删掉本工具的标记块（含两行标记），其余行原样保留。'''
+    # 这里不检查 BEGIN/END 的先后顺序（current_block 检查了）。
+    # 顺序被手工改乱（BEGIN 在 END 之后，即 i > j）时，
+    # lines[:i] + lines[j+1:] 会让两个区间重叠：实测结果是
+    # **块内内容重复一遍 + 两行标记都残留**（不丢内容，但结构已坏）。
+    # 这是已知局限：hosts 被改乱本就异常，此时该手工检查文件；
+    # 要加固可加 i<j 保护。
     if BEGIN not in lines or END not in lines:
         return lines
     i, j = lines.index(BEGIN), lines.index(END)
@@ -102,6 +113,8 @@ def _write_atomic(path: Path, text: str) -> None:
         with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
             f.write(text)
             f.flush()
+            # fsync 必须在 replace 之前：否则内容可能还留在系统缓存里，
+            # 断电/蓝屏后 os.replace 已经生效、数据却没落盘 → hosts 变空。
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError:
@@ -117,13 +130,17 @@ def apply(domains: list[str], ip: str) -> tuple[bool, str]:
     if not is_admin():
         return False, '需要管理员/root 权限才能修改 hosts'
     path = hosts_path()
+    # 先把旧块剥掉再写：重复执行 apply 不会叠加出多份，
+    # 域名列表改了也不会留下上一次的旧条目。
     lines = strip_block(_read_lines(path))
     block = [BEGIN]
     for d in domains:
         block.append(f'{ip}\t{d}')
     block.append(END)
+    # 去掉尾部空行：否则每写一次就多留一个空行，反复开关会越积越多。
     while lines and not lines[-1].strip():
         lines.pop()
+    # 末尾统一补一个换行：hosts 最后一行缺换行时，部分解析器会忽略它。
     new = '\n'.join(lines + ([''] if lines else []) + block) + '\n'
     try:
         _write_atomic(path, new)
@@ -140,6 +157,8 @@ def revert() -> tuple[bool, str]:
     if not path.exists():
         return True, 'hosts 不存在，无需清理'
     lines = _read_lines(path)
+    # 只用 BEGIN 判定：END 那一行可能被用户手工删掉，
+    # 这时只要还能找到 BEGIN，就应该把残留清干净。
     if BEGIN not in lines:
         return True, 'hosts 中没有本工具的记录'
     new = '\n'.join(strip_block(lines)) + '\n'
@@ -151,6 +170,7 @@ def revert() -> tuple[bool, str]:
 
 
 def describe() -> str:
+    '''给人看的当前状态（current_block 为空即无残留）。'''
     lines = _read_lines(hosts_path())
     block = current_block(lines)
     if not block:

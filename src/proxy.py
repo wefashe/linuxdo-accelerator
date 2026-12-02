@@ -5,7 +5,7 @@
   ① linux.do：ECH 加密隧道（伪装 SNI）
   ② GitHub 系：真实 IP + 明文 SNI 直连（只被 DNS 污染，SNI 未封）
   ③ raw.githubusercontent.com：URL 重写到 jsDelivr 镜像
-判断逻辑在 _fetch_upstream()，原理详见 README「三种加速原理」章。
+判断逻辑在 _fetch_upstream()，能加速哪些站点见 README「能加速哪些站点」一节。
 
 ════════════════════════════════════════════════════════════════════
 【完整链路】
@@ -140,6 +140,8 @@ MAX_H1_BODY = 16 * 1024 * 1024
 
 
 class Request:
+    '''一条已解密的客户端 HTTP 请求（方法/路径/头/body 都是明文）。'''
+
     def __init__(self, method: str, target: str, version: str, headers: list[tuple[str, str]], body: bytes) -> None:
         self.method = method
         self.target = target
@@ -161,6 +163,12 @@ class Request:
 
     @property
     def keep_alive(self) -> bool:
+        '''这条连接能否继续复用。
+
+        两个版本的**默认值相反**（很容易踩）：
+          HTTP/1.1 默认保持，只有显式 Connection: close 才关；
+          HTTP/1.0 默认关闭，必须显式 Connection: keep-alive 才保持。
+        '''
         conn = (self.header('connection') or '').lower()
         if self.version.upper() == 'HTTP/1.0':
             return 'keep-alive' in conn
@@ -168,6 +176,12 @@ class Request:
 
 
 def _read_headers(sock: ssl.SSLSocket, buf: bytes) -> tuple[list[str], bytes]:
+    '''读到 \r\n\r\n 为止，返回 (头部各行, 剩余字节)。
+
+    头部用 latin-1 解码：HTTP 头是**字节语义**，latin-1 把 0-255 一一
+    映射成字符，不会因为某个字节不是合法 UTF-8 而整条连接报错。
+    MAX_HEADER 是硬上限：没有它，客户端可以无限发头把内存吃光。
+    '''
     while b'\r\n\r\n' not in buf:
         chunk = sock.recv(RECV_SIZE)
         if not chunk:
@@ -274,6 +288,10 @@ def read_request(sock: ssl.SSLSocket, buf: bytes = b'') -> tuple[Request | None,
 def _respond(sock: ssl.SSLSocket, status: int, reason: str, headers: list[tuple[str, str]], body: bytes) -> None:
     out = [f'HTTP/1.1 {status} {reason}']
     for k, v in headers:
+        # 跳过两类头：
+        #   逐跳头（Connection / Keep-Alive / Transfer-Encoding 等）只对
+        #   “当前这一跳”有效，传给下一条连接会造成语义错乱；
+        #   Content-Length 由本函数按实际 body 重算（body 可能已被改写）。
         if k.lower() in HOP_BY_HOP or k.lower() == 'content-length':
             continue
         out.append(f'{k}: {v}')
@@ -359,6 +377,8 @@ def _rewrite_mirror(
     rest = parts[3] if len(parts) > 3 else ''
     new_path = f'/gh/{user}/{repo}@{branch}/{rest}' if rest else f'/gh/{user}/{repo}@{branch}'
 
+    # min(index, len-1)：重试索引可能超出镜像数量（tries 由调用方决定），
+    # 越界时锁在最后一个镜像，而不是抛 IndexError。
     mirror = cfg.raw_mirrors[min(index, len(cfg.raw_mirrors) - 1)]
     return mirror, new_path
 
@@ -773,6 +793,8 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
         '''在池线程里转发一个请求并回写响应。'''
         try:
             if not host or not cfg.matches(host):
+                # 421 Misdirected Request：字面意思“你找错人了”，
+                # 比 404 更能说明“这个域名不归本代理管”。
                 _send_simple(stream_id, 421, f'本代理只接管: {", ".join(cfg.proxy_domains)}')
                 return
 
@@ -797,6 +819,8 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
             else:
                 # chunked 没有长度信息，显示 0 B 占位，让大小列始终对齐
                 size_col = f'  {_human_size(0):>10}'
+            # 5xx 用 WARNING 级别：控制台默认只显示 INFO 及以上，
+            # 这样服务端错误在屏幕上会明显不同（同时也会进日志文件）。
             log.log(
                 logging.WARNING if resp.status >= 500 else logging.INFO,
                 '[%d] %-4s %-30s %7.2fs%s',
@@ -836,6 +860,8 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                     conn.send_headers(
                         stream_id,
                         out_headers,
+                        # 只有「非流式且 body 为空」才在头里就结束流；
+                        # 否则要等 body 发完再 END_STREAM，提前结束会截断响应。
                         end_stream=(not streaming and not resp.body),
                     )
                 except h2.exceptions.H2Error as e:

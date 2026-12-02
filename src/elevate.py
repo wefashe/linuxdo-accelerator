@@ -19,10 +19,16 @@ def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except (AttributeError, OSError):
+        # 非 Windows，或 shell32 调用被安全软件拦：一律当成“没有权限”。
+        # 宁可多走一次提权流程（顶多多一个 UAC 提示），也不要误判成有权限、
+        # 然后去改 hosts / 证书库却静默失败——那种失败比多弹一次窗难查得多。
         return False
 
 
 def _quote(s: str) -> str:
+    '''给含空格的参数加双引号。'''
+    # 这些参数最后会被拼成**一条命令行字符串**交给 ShellExecuteW，
+    # 路径里的空格（如 C:\Program Files\...）不加引号会被当成两个参数。
     return f'"{s}"' if ' ' in s else s
 
 
@@ -73,11 +79,17 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
         exe = _windowless_python()
         params = [str(_entry_script())]
     params.extend(extra_args or [])
+    # ShellExecuteW 只接受一条命令行字符串（不是参数数组），
+    # 所以这里自己拼，并对含空格的项加引号。
     arg_line = ' '.join(_quote(p) for p in params)
     log.debug('申请管理员权限重启: %s %s', exe, arg_line)
     try:
+        # 参数依次：父窗口(None)、动作(runas = 触发 UAC 提权)、
+        #          可执行文件、命令行参数、工作目录(None = 继承)、
+        #          显示方式(1 = SW_SHOWNORMAL)
         rc = ctypes.windll.shell32.ShellExecuteW(None, 'runas', exe, arg_line, None, 1)
-        # ShellExecuteW 返回 > 32 表示成功
+        # ShellExecuteW 返回 > 32 表示成功（这是 Win32 历史上的惯例：
+        # 小数值都是错误码，比如 5 = 拒绝访问，1223 = 用户点了“取消”）
         if rc <= 32:
             log.error('提权未发起，ShellExecuteW 返回 %s（5=拒绝访问，1223=用户取消）', rc)
             return False

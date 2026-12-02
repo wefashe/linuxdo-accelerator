@@ -137,10 +137,12 @@ def acquire() -> bool:
 
 
 def _token_path() -> Path:
+    '''控制令牌文件路径（每个实例随机生成，退出时删除）。'''
     return config.data_dir() / TOKEN_FILE
 
 
 def _port_path() -> Path:
+    '''控制端口文件路径（写的是**实际**端口：固定端口被占时会回退到随机端口）。'''
     return config.data_dir() / PORT_FILE
 
 
@@ -180,6 +182,8 @@ def send_stop(cfg: config.Config) -> bool:
         with socket.create_connection(('127.0.0.1', control_port(cfg)), timeout=2) as s:
             s.sendall(f'stop {token}\n'.encode())
             s.settimeout(3)
+            # 必须等对端回 'bye' 才算真的受理：只把字节发出去不代表它处理了
+            # （可能端口被别的程序占着，或它正卡在别处）。
             return b'bye' in s.recv(64)
     except OSError as e:
         log.debug('发送停止指令失败: %s', e)
@@ -192,6 +196,7 @@ def serve_control(cfg: config.Config, on_stop):
     返回监听 socket；彻底失败时返回 None。
     on_stop 里应该完成清理并让进程退出。
     '''
+    # 128 位随机令牌：本机任何程序都能连 127.0.0.1，靠它防止别人误发指令关掉加速器
     token = secrets.token_hex(16)
     try:
         _token_path().write_text(token, 'utf-8')
@@ -199,6 +204,8 @@ def serve_control(cfg: config.Config, on_stop):
         log.warning('写入控制令牌失败: %s', e)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # SO_REUSEADDR：避免上一实例刚退出时端口还在 TIME_WAIT，
+    # 导致重启时 bind 失败（Windows 上这个现象很常见）。
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     port = cfg.control_port
@@ -220,9 +227,11 @@ def serve_control(cfg: config.Config, on_stop):
     except OSError as e:
         log.warning('写入控制端口失败: %s', e)
 
+    # backlog 取小值就够：正常情况只会有一个客户端来发“停止”
     srv.listen(8)
 
     def loop() -> None:
+        '''收连接 → 验指令与令牌 → 合法 stop 就调 on_stop 并退出循环。'''
         while True:
             try:
                 conn, _ = srv.accept()
@@ -246,6 +255,7 @@ def serve_control(cfg: config.Config, on_stop):
                 except OSError:
                     pass
 
+    # daemon=True：这个线程只服务“停止”指令，不应阻止进程退出
     threading.Thread(target=loop, name='control', daemon=True).start()
     log.debug('控制端口就绪 127.0.0.1:%s', port)
     return srv

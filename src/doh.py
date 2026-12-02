@@ -308,17 +308,30 @@ def parse_https(rdata: bytes) -> HttpsRecord:
 # urllib 每次查询都重新握手；这里按 endpoint 复用 HTTPSConnection。
 # HTTP/1.1 一条连接同一时刻只能跑一个请求，所以每个 endpoint 配一把锁
 # 串行化。DoH 结果是缓存的，查询本身低频，串行不会成为瓶颈。
+#
+# 为什么直接用 http.client 而不用 requests：
+#   - 只需 POST 一段 bytes + 读回一段 bytes，用不到 requests 的其他特性；
+#   - requests 默认不复用连接（要再用 Session），还会多一层依赖。
+# 安全提醒：http.client.HTTPSConnection 从 Python 3.4.3 起**默认校验**
+# 服务器证书，这里没有、也不应该传任何“关掉校验”的参数。
 _conns: dict[str, http.client.HTTPSConnection] = {}
 _conn_locks: dict[str, threading.Lock] = {}
 _conns_lock = threading.Lock()
 
 
 def _endpoint_lock(endpoint: str) -> threading.Lock:
+    '''取某个端点的串行锁（不存在就创建）。'''
+    # setdefault 必须在 _conns_lock 里做：否则两个线程可能各自新建一把锁，
+    # 结果同一个端点被两个锁分别保护，等于没锁。
     with _conns_lock:
         return _conn_locks.setdefault(endpoint, threading.Lock())
 
 
 def _get_conn(endpoint: str) -> http.client.HTTPSConnection:
+    '''取（必要时新建）某个端点的长连接。
+
+    延迟到第一次用时才建：导入模块时不该开网络连接。
+    '''
     with _conns_lock:
         conn = _conns.get(endpoint)
         if conn is None:
@@ -335,6 +348,7 @@ def _get_conn(endpoint: str) -> http.client.HTTPSConnection:
 
 
 def _drop_conn(endpoint: str) -> None:
+    '''丢弃某个端点的连接（出错后调用，下次会重连）。'''
     with _conns_lock:
         conn = _conns.pop(endpoint, None)
     if conn is not None:
@@ -345,6 +359,7 @@ def _drop_conn(endpoint: str) -> None:
 
 
 def _post_once(conn: http.client.HTTPSConnection, endpoint: str, body: bytes) -> bytes:
+    '''在给定连接上发一次 DoH 请求，返回响应体。'''
     parts = urlsplit(endpoint)
     path = parts.path or '/'
     if parts.query:
@@ -353,9 +368,13 @@ def _post_once(conn: http.client.HTTPSConnection, endpoint: str, body: bytes) ->
         'POST',
         path,
         body=body,
+        # 两个头都必须是 dns-message：Content-Type 告诉服务器“我发的是 DNS 报文”，
+        # Accept 告诉它“我也只要 DNS 报文”（否则可能回 HTML 错误页）。
         headers={'Content-Type': DNS_MESSAGE, 'Accept': DNS_MESSAGE},
     )
     resp = conn.getresponse()
+    # 先读干净再判状态码：不读的话响应体会留在连接里，
+    # 影响这条长连接的下一次复用。
     data = resp.read()
     if resp.status != 200:
         raise RuntimeError(f'DoH 返回 HTTP {resp.status}')

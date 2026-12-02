@@ -289,6 +289,11 @@ def configure_logging(
     '''
     import logging.handlers
 
+    log.debug(
+        'configure_logging: 开始配置日志（控制台输出=%s 详细格式=%s 调试模式=%s）',
+        console_stream is not None, detailed_console, verbose,
+    )
+
     root = logging.getLogger()
 
     # ① 先拆掉所有旧 handler（重复调用时不拆会重复输出）
@@ -309,6 +314,9 @@ def configure_logging(
     root.setLevel(logging.DEBUG)
 
     # ③ 控制台 handler（用户视角）
+    #    console_desc 只为下面「写进文件」的那条日志服务：
+    #    控制台 handler 自己的级别是 INFO，在文件 handler 装好之前打 DEBUG 会两头丢掉。
+    console_desc = '未启用（日志只落文件）'
     if console_stream is not None:
         # ★ 必须包成异步的：控制台被选中文字时写入会阻塞，同步写会把
         #   所有转发 worker 一起拖死（见 _AsyncConsoleStream 的说明）。
@@ -331,6 +339,7 @@ def configure_logging(
             # 默认只到 INFO；加 -v 才降到 DEBUG 显示技术细节
             ch.setLevel(logging.DEBUG if verbose else logging.INFO)
         root.addHandler(ch)
+        console_desc = f'level={logging.getLevelName(ch.level)} detailed={detailed_console}'
 
     # ④ 文件 handler（排错视角）
     try:
@@ -347,15 +356,27 @@ def configure_logging(
         #   %(threadName)s           → 线程名，并发问题一眼看出是哪个连接
         fh.setFormatter(
             logging.Formatter(
-                '%(asctime)s.%(msecs)03d %(levelname)-7s [%(name)s:%(lineno)d] (%(threadName)s) %(message)s',
+                # ① pid 是必需的：开发态下父进程（tail）与提权子进程会同时写这一个文件，
+                #    没有 pid 就分不清哪行来自谁（排查时最容易误判的地方）。
+                # ② 控制台格式不加 pid：那一路只给用户看，越简洁越好。
+                '%(asctime)s.%(msecs)03d %(levelname)-7s pid=%(process)d [%(name)s:%(lineno)d] (%(threadName)s) %(message)s',
                 datefmt='%Y-%m-%d %H:%M:%S',
             )
         )
         fh.setLevel(logging.DEBUG)
         root.addHandler(fh)
-    except OSError:
+        log.debug(
+            'configure_logging: 文件日志已就绪（路径=%s 级别=DEBUG 单文件2MB 保留3份）',
+            log_dir() / 'accelerator.log',
+        )
+        # ★ 控制台 handler 的级别只能到这里才能记:之前打的话，
+        #   文件 handler 还没装，而控制台 handler 自己是 INFO，DEBUG 会被过滤，
+        #   结果这条日志两头都落不下。
+        log.debug('configure_logging: 控制台日志 %s', console_desc)
+    except OSError as e:
         # 日志写不了（目录只读、磁盘满）不应该让整个程序起不来
-        pass
+        log.debug('configure_logging: 无法创建日志文件（%s: %s），本次只有控制台输出',
+                  type(e).__name__, e)
 
     # ⑤ 一个 handler 都没有时，加个"黑洞"handler 避免 logging 报警告
     if not root.handlers:
@@ -366,6 +387,20 @@ def configure_logging(
     # 把我们要看的日志全冲没了。
     logging.getLogger('hpack').setLevel(logging.WARNING)
     logging.getLogger('h2').setLevel(logging.WARNING)
+
+
+def milestone(step: int, total: int, stage: str, **kv) -> None:
+    '''启动链路里程碑（DEBUG，只进文件，不打扰用户）。
+
+    格式固定为 `启动里程碑 <step>/<total> <阶段>: k=v k=v`，
+    目的是排查时一条 grep 就能把整条启动链按顺序串起来：
+
+        Select-String accelerator.log -Pattern '启动里程碑'
+
+    失败步骤同样记录（ok=False 加原因），所以能直接看出卡在哪一步。
+    '''
+    detail = ' '.join(f'{k}={v}' for k, v in kv.items())
+    log.debug('启动里程碑 %d/%d %s: %s', step, total, stage, detail)
 
 
 # 这两个路径是模块级常量：一导入 config 就确定下来。
@@ -521,6 +556,8 @@ def domain_groups(domains: list[str]) -> list[tuple[str, list[str]]]:
         return []
     groups: dict[str, list[str]] = {}
     for d in domains:
+        # 取「能覆盖 d 的最短域名」当组名：
+        # 否则 connect.linux.do 会被归到自己名下，日志里就成了两组。
         parent = min(
             (p for p in domains if d == p or d.endswith('.' + p)), key=len
         )
@@ -718,6 +755,7 @@ class EchProvider:
         self._cache[host] = {
             'negative': True,
             'expires': time.time() + min(self.cfg.ech_cache_ttl, 600),
+            # float → int 截断存成整数秒；不会抛 ValueError（只有 int('abc') 才会）
             'fetched_at': int(time.time()),
         }
         self._save()
@@ -731,7 +769,7 @@ class EchProvider:
         self._cache[host] = {
             'ech': base64.b64encode(raw).decode(),
             'expires': time.time() + self.cfg.ech_cache_ttl,
-            'fetched_at': int(time.time()),  # 记录抓取时间，便于人工排查
+            'fetched_at': int(time.time()),  # 记录抓取时间，便于人工排查（float→int 不会抛错）
         }
         self._save()
 

@@ -112,12 +112,14 @@ def _tail_and_wait(cfg: config.Config, start_offset: int = 0) -> int:
         为什么不直接用 log.xxx：
           log 会把同一条写进日志文件，而我们都正在 tail 那个文件，
           用户会看到同一句出现两次。
-        行号留空占位（父进程这里没有有意义的行号），其余字段与文件一致。
+        行号留空占位（父进程这里没有有意义的行号），pid 用当前进程的，
+        其余字段与文件格式一致。
         '''
         now = time.time()
         stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+        # float → int 是直接截断，不会抛 ValueError（只有 int('abc') 才会）。
         ms = int((now % 1) * 1000)
-        return f'{stamp}.{ms:03d} {level:<7} [{module}] (MainThread) {msg}\n'
+        return f'{stamp}.{ms:03d} {level:<7} pid={os.getpid()} [{module}] (MainThread) {msg}\n'
 
     if not write_out(detail_line('INFO', 'toggle', '已提权启动，正在显示后台日志（按 Ctrl+C 停止）…')):
         # 终端都没了，没有 tail 的意义；顺手停掉子进程，别留孤儿
@@ -223,31 +225,46 @@ def _tail_and_wait(cfg: config.Config, start_offset: int = 0) -> int:
 def start(cfg: config.Config) -> int:
     '''开启加速：建控制台 → 装证书 → 改 hosts → 起代理（阻塞）。'''
     cert_dir = config.data_dir() / 'certs'
+    # 里程碑：每个关键节点一条 DEBUG，失败也记（ok=False），
+    # 日志里 grep「启动里程碑」就能看出卡在第几步。
+    config.milestone(1, 7, '环境',
+                     listen=f'{cfg.listen_host}:{cfg.listen_port}',
+                     verbose=config.is_verbose(), cert_dir=str(cert_dir))
 
     # 到这里已经是管理员进程了，才创建控制台——避免提权前后各闪一个窗口
     stream = notice.ensure_console()
+    log.debug('start: ensure_console -> 控制台流=%s（False 表示日志只落文件）', stream is not None)
+    config.milestone(2, 7, '控制台', user_visible=stream is not None)
     if stream is not None:
         config.configure_logging(config.is_verbose(), console_stream=stream)
 
     # ★ 抢单实例锁。必须在动 hosts / 证书之前 ——
     # 否则两个实例都会去改 hosts，最后互相对不清。
     if not instance.takeover(cfg):
+        config.milestone(3, 7, '单实例锁', ok=False)
         notice.error(
             '已有另一个「LinuxDo加速器」在运行，并且无法让它退出。\n\n'
             '请在任务管理器中结束它，或稍后重试。'
         )
         return 1
+    config.milestone(3, 7, '单实例锁', ok=True)
 
     if not ca.install_ca(cert_dir):
+        config.milestone(4, 7, '根证书', ok=False)
         notice.error('无法把根证书写入系统信任库。\n\n请确认已允许管理员权限后重试。')
         return 1
+    config.milestone(4, 7, '根证书', ok=True)
 
     ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
     if not ok:
         # msg 是底层原因（如“需要管理员权限”），对用户太术语，换成能操作的提示
+        config.milestone(5, 7, 'hosts', ok=False,
+                         domains=len(cfg.proxy_domains), reason=msg)
         log.error('接管域名失败：%s', msg)
         notice.error('无法完成设置，请以管理员身份运行后重试。')
         return 1
+    config.milestone(5, 7, 'hosts', ok=True,
+                     domains=len(cfg.proxy_domains), target=cfg.hosts_target)
     # msg 里带内网 IP（如 127.211.73.84），对用户没意义，只说接了多少域名
     log.info('已接管 %d 个域名', len(cfg.proxy_domains))
 
@@ -265,6 +282,7 @@ def start(cfg: config.Config) -> int:
 
     ctrl = instance.serve_control(cfg, on_stop)
     if ctrl is None:
+        config.milestone(6, 7, '控制端口', ok=False)
         # 没有控制通道就无法被“下次双击”停掉，会变成一个只能靠任务管理器
         # 结束的僵尸实例——宁可本次不启动。
         notice.error(
@@ -272,9 +290,12 @@ def start(cfg: config.Config) -> int:
             '否则程序将无法正常关闭。'
         )
         return 1
+    config.milestone(6, 7, '控制端口', ok=True)
     # 关闭控制台窗口 / Ctrl+C 由 proxy.serve 统一注册的系统事件处理，
     # 它会打断 accept 让主线程走到下面的 finally
     def _ready(addr: str) -> None:
+        # 第 7 步是整条链的终点：监听已绑定、可以对外服务了
+        config.milestone(7, 7, '监听就绪', addr=addr, browser='已发起（后台线程）')
         log.info('已就绪，现在可以访问 https://linux.do')
         # 窗口右上角就有叉、按 Ctrl+C 也能停，这些用户自己会试出来。
         # 而且 “hosts” 是技术细节，弹出消息里早就不提了，日志也一并降下去。
@@ -321,7 +342,8 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
     stopped = False
     if instance.is_running(cfg):
         stopped = instance.send_stop(cfg)
-        # 等常驻进程真正退出（它会自己还原 hosts）
+        # 等常驻进程真正退出（它会自己还原 hosts）。
+        # 50 × 0.1s = 最多等 5 秒：足够它走完 cleanup，又不至于让用户干等。
         for _ in range(50):
             if not instance.is_running(cfg):
                 break
@@ -366,6 +388,8 @@ def uninstall(cfg: config.Config) -> int:
             return 1
         return 0  # 已提权重启，本进程退出
 
+    # 这里不检查 stop() 的返回值：即使代理没停干净，
+    # 该删的证书也必须先删（否则用户要求“卸载”了，证书却还在信任库里）。
     stop(cfg, quiet=True)
     cert_dir = config.data_dir() / 'certs'
     ok = ca.uninstall_ca(cert_dir)
@@ -396,13 +420,19 @@ def toggle(cfg: config.Config) -> int:
     '''
     running = instance.is_running(cfg)
     dirty = hosts.has_block()
-    log.debug('状态检测：实例运行中=%s hosts残留=%s', running, dirty)
+    is_admin = elevate.is_admin()
+    is_dev = notice.is_dev_run()
+    log.debug(
+        '状态检测：实例运行中=%s hosts 有残留=%s 是否管理员=%s 是否开发场景=%s',
+        running, dirty, is_admin, is_dev,
+    )
 
     if running or dirty:
+        log.debug('决策：当前视为「已开启」—— 执行关闭并清理残留')
         return stop(cfg, need_admin=True)
 
-    if not elevate.is_admin():
-        if notice.is_dev_run():
+    if not is_admin:
+        if is_dev:
             # ★ 开发 / 终端场景（源码运行，或 cmd 里跑 exe）：提权但不要让子进程开黑窗。
             # 提权用 ShellExecuteW(runas) 拉起的是**独立新进程**，它的输出
             # 回不到当前终端，若让它 AllocConsole 就会另弹一个黑窗。
@@ -429,16 +459,22 @@ def toggle(cfg: config.Config) -> int:
             except OSError:
                 start_offset = 0
 
+            log.debug('决策：终端（开发）场景 —— 子进程只写文件，由本窗口转发显示，offset=%s', start_offset)
             if not elevate.relaunch_as_admin(['--quiet']):
+                log.debug('决策：用户取消了管理员授权（终端场景）')
                 notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
                 return 1
+            log.debug('决策：管理员子进程已启动，开始转发它的日志')
             return _tail_and_wait(cfg, start_offset)
         # 双击 exe：无控制台，让子进程自己 AllocConsole 开一个窗口，
         # 用户能看到进度，关闭窗口即停止并还原。
+        log.debug('决策：双击启动 —— 交给提权后的子进程自己开日志窗口')
         if not elevate.relaunch_as_admin([]):
+            log.debug('决策：用户取消了管理员授权（双击场景）')
             notice.error('开启加速需要管理员权限（安装根证书 + 修改系统设置）。\n\n已取消。')
             return 1
         return 0  # 已提权重启，本进程退出
+    log.debug('决策：已是管理员 —— 直接启动加速')
     return start(cfg)
 
 

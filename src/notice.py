@@ -32,10 +32,18 @@ def has_console() -> bool:
     这块已经因为「猜 stdout」出过三次问题，所以彻底换成 OS 事实。
     '''
     if os.name != 'nt':
+        log.debug('has_console: 非 Windows 平台，按 stdout 判断 -> %s', sys.stdout is not None)
         return sys.stdout is not None
     try:
-        return bool(ctypes.windll.kernel32.GetConsoleWindow())
-    except (AttributeError, OSError):
+        kernel32 = ctypes.windll.kernel32
+        # 句柄必须按指针取值：默认 c_int 在 64 位下可能截断，
+        # 日志里的句柄值就对不上了（这个函数只在这里用，改 restype 不影响其它调用）。
+        kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+        hwnd = kernel32.GetConsoleWindow()
+        log.debug('has_console: 检查是否存在控制台窗口 hwnd=0x%X -> %s', hwnd or 0, bool(hwnd))
+        return bool(hwnd)
+    except (AttributeError, OSError) as e:
+        log.debug('has_console: 查询控制台窗口失败（%s），按无控制台处理 -> False', e)
         return False
 
 
@@ -52,9 +60,13 @@ def is_dev_run() -> bool:
       双击 exe                     → frozen=True + 无控制台 → False
       cmd 里跑 exe                 → frozen=True + 有控制台 → True
     '''
-    if not getattr(sys, 'frozen', False):
+    frozen = bool(getattr(sys, 'frozen', False))
+    if not frozen:
+        log.debug('is_dev_run: 源码运行（未打包），算作开发场景 -> True')
         return True
-    return has_console()
+    has = has_console()
+    log.debug('is_dev_run: 已打包，是否附有控制台=%s -> 开发场景=%s', has, has)
+    return has
 
 
 def set_quiet() -> None:
@@ -66,6 +78,7 @@ def set_quiet() -> None:
     global _quiet, _popups_enabled
     _quiet = True
     _popups_enabled = False
+    log.debug('set_quiet: 已切到静默模式（不开控制台、不弹窗）')
 
 
 def disable_popups() -> None:
@@ -115,7 +128,8 @@ def _disable_quick_edit() -> None:
         # 句柄返回值必须显式声明为指针（默认 int 在 64 位下会截断）；
         # 用独立实例，不影响 has_console / set_console_title 用的
         # ctypes.windll.kernel32 的默认签名。
-        k32 = ctypes.WinDLL('kernel32')
+        # use_last_error 只为失败时能记下 Win32 错误码，便于排错。
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         k32.CreateFileW.restype = ctypes.c_void_p
         k32.CreateFileW.argtypes = [
             ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
@@ -132,20 +146,32 @@ def _disable_quick_edit() -> None:
             FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None,
         )
         if not handle or handle == ctypes.c_void_p(-1).value:
+            log.debug('quickedit: 拿不到控制台输入句柄（err=%s），本次不关快速编辑',
+                      ctypes.get_last_error())
             return
         try:
             mode = ctypes.c_uint32()
             if not k32.GetConsoleMode(handle, ctypes.byref(mode)):
+                log.debug('quickedit: 读不到控制台输入模式（err=%s），本次不关快速编辑',
+                          ctypes.get_last_error())
                 return
-            k32.SetConsoleMode(
+            new_mode = (mode.value | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+            ok = bool(k32.SetConsoleMode(handle, new_mode))
+            log.debug(
+                'quickedit: %s（拖选不会再冻结日志） 模式 0x%X -> 0x%X 原QE=%s 现QE=%s 句柄=0x%X%s',
+                '已关闭快速编辑' if ok else '关闭快速编辑失败',
+                mode.value, new_mode,
+                bool(mode.value & ENABLE_QUICK_EDIT_MODE),
+                bool(new_mode & ENABLE_QUICK_EDIT_MODE),
                 handle,
-                (mode.value | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE,
+                '' if ok else ' err=%s' % ctypes.get_last_error(),
             )
         finally:
             k32.CloseHandle(handle)
-    except (AttributeError, OSError):
+    except (AttributeError, OSError) as e:
         # 非 Windows / 拿不到控制台：不应影响程序启动
-        pass
+        log.debug('quickedit: 关闭快速编辑时出错（%s: %s），已忽略，不影响启动',
+                  type(e).__name__, e)
 
 
 def ensure_console():
@@ -158,26 +184,33 @@ def ensure_console():
     '''
     global _console_stream
     if _console_stream is not None:
+        log.debug('ensure_console: 已有可用的日志输出流，直接复用')
         return _console_stream
     if os.name != 'nt':
+        log.debug('ensure_console: 非 Windows 平台，不创建控制台 -> None')
         return None
 
     # 静默模式：提权子进程不开控制台（日志写文件，由父进程 tail 展示）
     if _quiet:
+        log.debug('ensure_console: 静默模式（提权子进程），日志交给父进程显示 -> None')
         return None
 
     # 已经有真实控制台（命令行 / cmd 里跑 exe）就直接复用，不再另开一个。
     # 用 GetConsoleWindow 判断，不看 sys.stdout 的状态（原因见 has_console）。
     # ★ 这里**不动**快速编辑：调试场景需要框选复制日志（见 _disable_quick_edit）。
     if has_console():
+        log.debug('ensure_console: 已有控制台窗口，复用它（调试场景，不改交互模式）')
         out = sys.stdout
         if out is not None:
             return out
+        log.debug('ensure_console: 虽有控制台窗口但 stdout 不可用，改走新建控制台')
 
     try:
         kernel32 = ctypes.windll.kernel32
         if not kernel32.AllocConsole():
+            log.debug('ensure_console: 新建控制台失败 -> None（日志只写文件）')
             return None
+        log.debug('ensure_console: 已新建控制台窗口 hwnd=0x%X', kernel32.GetConsoleWindow())
         kernel32.SetConsoleOutputCP(65001)  # UTF-8，否则中文日志是乱码
         kernel32.SetConsoleCP(65001)
         set_console_title('linux.do 加速器')
@@ -186,9 +219,10 @@ def ensure_console():
         _console_stream = open('CONOUT$', 'w', encoding='utf-8', buffering=1, errors='replace')
         sys.stdout = _console_stream
         sys.stderr = _console_stream
+        log.debug('ensure_console: 日志输出已接到新控制台（窗口已就绪）')
         return _console_stream
     except (OSError, AttributeError) as e:
-        log.debug('创建控制台失败: %s', e)
+        log.debug('ensure_console: 创建控制台失败（%s: %s），日志只写文件', type(e).__name__, e)
         return None
 
 
@@ -199,16 +233,20 @@ MB_SETFOREGROUND = 0x10000
 
 
 def _message_box(text: str, title: str, flags: int, timeout_ms: int = 0) -> None:
+    '''弹系统消息框；timeout_ms > 0 时自动关闭（不需要用户点确定）。'''
     try:
         user32 = ctypes.windll.user32
         if timeout_ms:
             # MessageBoxTimeoutW 未在文档中公开，但 user32 稳定提供；
             # 缺它时回退到普通 MessageBox，避免直接崩。
             try:
+                # 参数：父窗口(0 = 无)、正文、标题、图标/按钮标志、
+                #      语言 ID(0 = 默认)、超时毫秒
                 user32.MessageBoxTimeoutW(0, text, title, flags, 0, timeout_ms)
                 return
             except (AttributeError, OSError):
                 pass
+        # MB_SETFOREGROUND：把窗口带到前台，否则可能藏在浏览器后面、用户看不到
         user32.MessageBoxW(0, text, title, flags | MB_SETFOREGROUND)
     except (AttributeError, OSError) as e:
         log.debug('弹窗失败: %s', e)
@@ -227,13 +265,18 @@ def info(text: str, title: str = 'linux.do 加速器') -> None:
 
 
 def error(text: str, title: str = 'linux.do 加速器') -> None:
-    '''错误提示，需用户确认。'''
+    '''错误提示，需用户确认。
+
+    与 info 的区别只有两点：图标不同、**不设超时**。
+    错误必须让人看见并主动点掉，不能自己消失。
+    '''
     log.error('%s', _one_line(text))
     if _popups_enabled:
         _message_box(text, title, MB_ICONERROR)
 
 
 def warn(text: str, title: str = 'linux.do 加速器') -> None:
+    '''警告提示（同样不自动关闭）。'''
     log.warning('%s', _one_line(text))
     if _popups_enabled:
         _message_box(text, title, MB_ICONWARNING)

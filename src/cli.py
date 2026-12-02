@@ -31,17 +31,21 @@ def setup_logging(verbose: bool) -> None:
 
 
 def _cfg() -> config.Config:
+    '''取配置。包一层是为了所有子命令都走同一入口（以后换配置源只改这里）。'''
     return config.load_config()
 
 
 def _provider(cfg: config.Config) -> config.EchProvider:
+    '''取 ECH 提供者（带缓存）。同理：子命令不必关心它怎么构造。'''
     return config.EchProvider(cfg)
 
 
 def cmd_fetch(a: argparse.Namespace) -> int:
+    '''直接用 ECH 抓一个 URL（诊断用：不经浏览器，验证链路是否通）。'''
     cfg = _cfg()
     prov = _provider(cfg)
     url = a.url
+    # 容许只写域名：`fetch linux.do` 不用打 https://
     if '://' not in url:
         url = 'https://' + url
     parts = urlsplit(url)
@@ -63,10 +67,12 @@ def cmd_fetch(a: argparse.Namespace) -> int:
         Path(a.save).write_bytes(resp.body)
         log.info('已保存 %d 字节 -> %s', len(resp.body), a.save)
     print(resp.body[: a.preview].decode('utf-8', 'replace'))
+    # 退出码给脚本用：0 = 2xx/3xx，1 = 4xx/5xx
     return 0 if resp.status < 400 else 1
 
 
 def cmd_resolve(a: argparse.Namespace) -> int:
+    '''诊断 DNS：查 HTTPS 记录（TYPE 65）并打印其中的 ECHConfigList。'''
     cfg = _cfg()
     for host in a.domains:
         print(f'== {host}')
@@ -106,8 +112,10 @@ def cmd_ech(a: argparse.Namespace) -> int:
 
 
 def cmd_ca(a: argparse.Namespace) -> int:
+    '''生成/查看根 CA；--install 直接装进系统信任库（需管理员）。'''
     cert_dir = config.data_dir() / 'certs'
     cert_path, _ = ca.ensure_ca(cert_dir)
+    # 指纹打出来是给用户手工核对的（防中间人事后调包），别当日志噪音删掉
     fp = ca.ca_fingerprint(cert_dir)
     print(f'根 CA 证书: {cert_path}')
     print(f'SHA-256 指纹: {fp}')
@@ -124,6 +132,7 @@ def cmd_ca(a: argparse.Namespace) -> int:
 
 
 def cmd_hosts(a: argparse.Namespace) -> int:
+    '''hosts on/off/show：改系统 hosts 指向本代理（on/off 需管理员）。'''
     cfg = _cfg()
     if a.action == 'on':
         ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
@@ -148,6 +157,10 @@ def cmd_start(a: argparse.Namespace) -> int:
         cfg.listen_port = a.port
     prov = _provider(cfg)
     cert_dir = config.data_dir() / 'certs'
+    # CLI 启动路径的里程碑（共 4 步：与双击路径的 7 步是两套，各自编号）
+    config.milestone(1, 4, '环境',
+                     listen=f'{cfg.listen_host}:{cfg.listen_port}',
+                     verbose=config.is_verbose(), cert_dir=str(cert_dir))
     log.info('提示：先执行 hosts on 并信任本地 CA，再用浏览器访问 https://linux.do')
     if not hosts.has_block():
         log.warning('hosts 尚未指向本代理，浏览器不会走这里')
@@ -155,8 +168,10 @@ def cmd_start(a: argparse.Namespace) -> int:
     # 命令行启动同样遵守单实例：已有实例时自动接管（先停旧的再启动），
     # 这样换端口/改配置时不用先手动关掉旧的。
     if not instance.takeover(cfg):
+        config.milestone(2, 4, '单实例锁', ok=False)
         log.error('已有另一个实例在跑且无法停止，请先在任务管理器里结束它')
         return 1
+    config.milestone(2, 4, '单实例锁', ok=True)
 
     # ★ 必须建立控制通道。
     # 否则这个实例会变成一个“占了互斥体、却没人能停掉”的僵尸。
@@ -169,11 +184,17 @@ def cmd_start(a: argparse.Namespace) -> int:
         os._exit(0)
 
     if instance.serve_control(cfg, _on_stop) is None:
+        config.milestone(3, 4, '控制端口', ok=False)
         log.error('无法建立控制通道，已取消启动（否则会变成无法关闭的实例）')
         return 1
+    config.milestone(3, 4, '控制端口', ok=True)
+
+    def _on_ready(addr: str) -> None:
+        config.milestone(4, 4, '监听就绪', addr=addr)
+        log.info('已就绪')
 
     try:
-        proxy.serve(cfg, prov, cert_dir, on_ready=lambda _addr: log.info('已就绪'))
+        proxy.serve(cfg, prov, cert_dir, on_ready=_on_ready)
     except (OSError, RuntimeError) as e:
         winerr = getattr(e, 'winerror', None)
         if winerr == 10013 or getattr(e, 'errno', None) in (13, 98):
@@ -206,6 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
         description='LinuxDo 本地加速器（DoH 取 ECH + 本地终结代理）。不带参数运行即开启/关闭。',
     )
     ap.add_argument('-v', '--verbose', action='store_true', help='输出 DEBUG 级日志')
+    # --quiet 是内部参数（提权父进程给子进程传的），用 SUPPRESS 不让它出现在 help 里
     ap.add_argument('--quiet', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--stop', action='store_true', help='停止加速（等同于再次双击）')
     ap.add_argument('--status', action='store_true', help='用弹窗显示当前状态')
@@ -261,6 +283,7 @@ def _ensure_stdio() -> None:
 
 
 def _run() -> int:
+    '''解析参数并分发。有子命令就跑子命令，否则走双击逻辑（开/关加速）。'''
     ap = build_parser()
     a = ap.parse_args()
     setup_logging(a.verbose)
@@ -270,6 +293,8 @@ def _run() -> int:
         notice.set_quiet()
 
     if a.cmd:
+        # 各 cmd_* 函数都返回 int，这里只是显式转一下类型；
+        # 不会抛 ValueError（只有 int('abc') 这种字符串才会）。
         return int(a.func(a))
 
     # 无子命令 = 双击模式
