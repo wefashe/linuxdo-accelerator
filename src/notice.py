@@ -13,6 +13,7 @@ import ctypes
 import logging
 import os
 import sys
+import unicodedata
 
 log = logging.getLogger(__name__)
 
@@ -216,6 +217,7 @@ def ensure_console():
     # ★ 这里**不动**快速编辑：调试场景需要框选复制日志（见 _disable_quick_edit）。
     if has_console():
         log.debug('ensure_console: 已有控制台窗口，复用它（调试场景，不改交互模式）')
+        _enable_vt_mode()  # 复用终端也尝试开颜色，失败无影响
         out = sys.stdout
         if out is not None:
             return out
@@ -232,6 +234,7 @@ def ensure_console():
         set_console_title('linux.do 加速器')
         # 拖选即冻结输出的根源就在这里，必须在开窗后立刻关掉
         _disable_quick_edit()
+        _enable_vt_mode()  # 先开 ANSI，banner 才能上色
         _console_stream = open('CONOUT$', 'w', encoding='utf-8', buffering=1, errors='replace')
         sys.stdout = _console_stream
         sys.stderr = _console_stream
@@ -280,20 +283,75 @@ def info(text: str, title: str = 'linux.do 加速器') -> None:
         _message_box(text, title, MB_ICONINFORMATION, timeout_ms=3000)
 
 
+# ANSI 颜色是否可用。AllocConsole / 复用终端时尝试开启，
+# 开启失败（旧版 conhost）就退回纯文本 banner，不会把转义序列喷到屏幕上。
+_vt_enabled = False
+
+
+def _enable_vt_mode() -> bool:
+    '''给控制台开启 ANSI 转义（ENABLE_VIRTUAL_TERMINAL_PROCESSING）。
+
+    Windows 10 1511 起支持。开启后 \\x1b[...m 才会被解释成颜色，
+    否则会原样显示成乱码。只在真正的控制台窗口里有效，重定向到文件时
+    GetConsoleMode 会失败，此时返回 False 就够了。
+    '''
+    global _vt_enabled
+    if _vt_enabled:
+        return True
+    try:
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        handle = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not k32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)):
+            log.debug('vt: 读不到控制台输出模式（err=%s）', ctypes.get_last_error())
+            return False
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        if not k32.SetConsoleMode(ctypes.c_void_p(handle), mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+            log.debug('vt: 设置输出模式失败（err=%s）', ctypes.get_last_error())
+            return False
+        _vt_enabled = True
+        log.debug('vt: 已开启 ANSI 转义（banner 可用颜色）')
+        return True
+    except (AttributeError, OSError) as e:
+        log.debug('vt: 开启 ANSI 转义失败（%s: %s），banner 用纯文本', type(e).__name__, e)
+        return False
+
+
 def banner(stream) -> None:
-    '''在控制台最前面打一块标题（不带时间戳）。
+    '''在控制台最前面打一块标题（居中 + 标题高亮，不带时间戳）。
 
     不走 logging：控制台 Formatter 会给每行加 'HH:MM:SS  ' 前缀，
     标题块就不成块了。代价是它不进日志文件。
 
-    分隔线用 ASCII '='：控制台代码页是 GBK(936)，'═' 会显示成乱码。
-    宽度 62，与请求日志行齐平。
+    为什么是 72 列：请求行总宽就是这个数，banner 与它共享右边界。
+      '[%d] ' (6) + '%-4s ' (5) + '%-30s' (30) + ' ' (1)
+      + '%7.2fs' (8) + '  %10s' (12) = 62，加时间戳 10 = 72。
+    改 proxy 那边请求行的列宽时，这里的 72 要同步。
+
+    双线顶格铺满 72 列：日志行左侧 10 列是时间戳，banner 若也缩进，
+    左上角会空出一块。
+
+    标题居中：按显示宽度算（中文占 2 列），否则居中会偏左。
+
+    高亮：_vt_enabled 为真时把标题文字刷成亮青加粗（前景色，不铺背景）。
+    早期试过整行青底黑字，但那条色带比日志本身还抢眼，标题反而不够清晰。
+    旧版 conhost 开不了 VT 时自动退回纯文本，不会把转义序列喷到屏幕上。
 
     stream 由调用方保证非 None（ensure_console 拿不到控制台时根本不会走到这里）。
     '''
-    rule = '=' * 62
+    width = 72
+    title = 'LinuxDo 加速器'
+    rule = '═' * width
+    # 显示宽度：中文占 2 列。用 len() 会算成 11，标题就会偏右
+    tw = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in title)
+    left = (width - tw) // 2
+    # 只给标题文字上色，空格不管：ANSI 序列不占显示宽度，不影响居中计算
+    shown = f'\x1b[1;96m{title}\x1b[0m' if _vt_enabled else title
+    bar = ' ' * left + shown + ' ' * (width - tw - left)
     try:
-        stream.write(f'{rule}\nLinuxDo 加速器\n{rule}\n')
+        stream.write(f'{rule}\n{bar}\n{rule}\n')
         stream.flush()
     except (OSError, ValueError) as e:
         log.debug('banner 写控制台失败: %s', e)
