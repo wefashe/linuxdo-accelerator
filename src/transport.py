@@ -114,6 +114,15 @@ _good_ip: dict[str, str] = {}
 #   一次超时就剔除会让这类站点每轮长轮询都重学（白花 1~3s）。
 _biz_fail: dict[str, int] = {}
 
+# ★ 全失败后的短暂冷却：网络全断时一次探测要 7~10 秒（两轮 × hard_cap）。
+#   用户连续刷新（实测间隔 8~10 秒）会每次都白等一遍。
+#   这里记住「上次全失败」，冷却期内的请求直接快速失败，不再跑完整探测。
+#   10 秒的选择：实测手刷间隔多在 8~34 秒，能盖掉最短那部分，
+#   又不至于在网络刚恢复时把人挡在外面太久。
+#   ★ 成功建立会话时会立即清除，不会把好状态也卡住。
+_FAIL_COOLDOWN = 10.0
+_fail_until: dict[str, float] = {}
+
 
 def _note_biz_fail(host: str, ip: str) -> None:
     '''真实请求失败时调用。同一 IP 连续两次失败才剔除学习记录。'''
@@ -2527,6 +2536,18 @@ class _H2Pool:
 
           预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选。
         '''
+        # ★ 上次全失败且还在冷却期：直接把异常报回去，不再跑一遍 7~10 秒。
+        #   实测全断场景下用户连续刷新，每次都白等两轮探测。
+        _cd = _fail_until.get(host, 0.0)
+        if _cd > time.time():
+            remain = _cd - time.time()
+            log.debug(
+                '[new] %s 上次探测全部失败，冷却中（还剩 %.1fs），快速失败',
+                host, remain,
+            )
+            raise RuntimeError(
+                f'{host} 上次所有候选均失败，{remain:.0f}s 后重试'
+            )
         # ① 先试「上次学到的 IP」：命中就能省掉解析 + 测速 + 多次预检。
         learned = _good_ip.get(host)
         # ★ 入口全景：排查「为什么这个域名又慢了」时，一行就能看出
@@ -2538,6 +2559,7 @@ class _H2Pool:
         if learned:
             sess = self._try_learned(host, learned, ech_bytes)
             if sess is not None:
+                _fail_until.pop(host, None)
                 return sess
 
         # ② 完整流程：最多两轮。第一轮用当前候选，全失败后清 IP 缓存
@@ -2593,9 +2615,10 @@ class _H2Pool:
                             '跳过 HEAD 兜底直接进第2轮',
                             host, len(ips) - self.cfg.probe_top_n,
                         )
-                        last = last or RuntimeError(
-                            f'{host} 第1轮 {probe_limit} 个候选均失败'
-                        )
+                        # ★ 这里刻意**不写 last**：第 1 轮只是「跳过兜底」，
+                        #   不是最终失败原因。写进去会被后面所有
+                        #   `last = last or ...` 挡住，导致第 2 轮真实跑了
+                        #   却仍报「第1轮 N 个候选均失败」（已实际踩到）。
                     elif _all_connect_failed(pick_fails):
                         # ★ 所有候选都卡在 TCP/TLS 层：HEAD 兜底同样要建连，
                         #   必然也超时，白等一个 hard_cap（实测 4s）。
@@ -2649,6 +2672,7 @@ class _H2Pool:
                     rest_ips = [x for x in ips if x != ip]
                     if rest_ips:
                         self._spawn_bg_rank(host, rest_ips, ech_bytes, ip, kbps)
+                    _fail_until.pop(host, None)
                     return sess
                 last = last or RuntimeError(
                     f'{host} 候选均未能建立会话（吞吐测速 + HEAD 兜底均失败）'
@@ -2661,6 +2685,18 @@ class _H2Pool:
                 # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
                 _ip_cache.pop(host, None)
                 log.debug('[learn] %s 首轮全失败，清 IP 缓存重新解析后重试', host)
+        # ★ 进入冷却：接下来的请求直接快速失败，不再白等 7~10 秒。
+        #   先清掉「学到的 IP」和候选缓存，冷却结束后会重新解析。
+        _fail_until[host] = time.time() + _FAIL_COOLDOWN
+        _good_ip.pop(host, None)
+        _ip_cache.pop(host, None)
+        log.debug(
+            '[new] %s 两轮全失败，进入 %.0fs 冷却（期间快速失败）',
+            host, _FAIL_COOLDOWN,
+        )
+        # ★ last 可能为空（第 1 轮只是跳过兜底、第 2 轮候选也空的情况），
+        #   给个中性描述，避免报出「NoneType: None」。
+        last = last or RuntimeError(f'{host} 两轮候选均未建立可用会话')
         # ★ 不要报“共 N 个候选”：实际参与数取决于该域名的解析结果
         #   （linux.do 往往只有 2 个，GitHub 有 10+）。写死 probe_top_n*2
         #   会让人以为试了 20 个，排查时反而被误导。
