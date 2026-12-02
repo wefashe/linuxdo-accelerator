@@ -74,8 +74,10 @@ from collections.abc import Iterator
 from concurrent.futures import (
     FIRST_COMPLETED,
     ThreadPoolExecutor,
-    TimeoutError as FutureTimeout,
     wait,
+)
+from concurrent.futures import (
+    TimeoutError as FutureTimeout,
 )
 from dataclasses import dataclass, field
 
@@ -96,13 +98,55 @@ log = logging.getLogger(__name__)
 _ip_cache: dict[str, tuple[float, list[str]]] = {}
 _IP_CACHE_TTL = 600  # 10 分钟
 
-# 按 host 记住「上次验证通过」的 IP（含 h2 预检）。
-# ★ 为什么单独记：解析+测速+多次预检很贵（实测首次 2.5~6s），
-#   而同一个域名在一段时间内稳定可用同一个 IP。学下来后下次直接用它，
-#   命中失败才回去走完整流程并重新学习。
-# TTL 比 IP 缓存略短：IP 会因容量调度失效，10 分钟后重学。
-_good_ip: dict[str, tuple[float, str]] = {}
-_GOOD_IP_TTL = 600
+# 按 host 记住「上次 HTTP 验证通过」的最优 IP。
+# ★ 为什么单独记：解析 + 测速 + 多次预检很贵（实测首次 2.5~6s），
+#   而同一个域名在相当长一段时间内稳定可用同一个 IP。
+# ★ 不设时间上限：只要该 IP 还能返回正常内容就一直用它，
+#   真正访问失败时才重学。
+_good_ip: dict[str, str] = {}
+
+# 业务请求失败计数。
+# ★ 为什么需要它：预检用 HEAD，而 HEAD 通不代表 GET 通。
+#   实测有的 IP 预检 188ms 通过，真实 GET 却挂 20 秒。这种 IP
+#   会一直被复用（预检每次都过），所以要在**真实请求**层面纠错。
+# ★ 为什么连续 2 次才剔除：Discourse 的长轮询故意挂到超时，
+#   一次超时就剔除会让这类站点每轮长轮询都重学（白花 1~3s）。
+_biz_fail: dict[str, int] = {}
+
+
+def _note_biz_fail(host: str, ip: str) -> None:
+    '''真实请求失败时调用。同一 IP 连续两次失败才剔除学习记录。'''
+    item = _good_ip.get(host)
+    if not item or item != ip:
+        # 失败的不是当前学习中的 IP（例如池里残留的旧会话）：不计也不剔。
+        log.debug(
+            '[learn] %s 的 %s 请求失败，但不是当前最优 IP（%s），不计数',
+            host, ip, item or '无',
+        )
+        return
+    n = _biz_fail.get(host, 0) + 1
+    if n >= 2:
+        _good_ip.pop(host, None)
+        _biz_fail.pop(host, None)
+        _ip_cache.pop(host, None)
+        # ★ 必须把池里同 host 的会话也丢掉。只删学习记录不够：
+        #   _pick_locked 仍会返回池里那条旧 IP 的会话，
+        #   pool.get 直接命中就绕过了 _new 的重新学习与预检，
+        #   下一次请求又打在这个刚被判定坏掉的 IP 上。
+        _pool_drop_host(host)
+        log.debug(
+            '[learn] %s 的 %s 连续 %d 次真实请求失败，剔除并重学', host, ip, n
+        )
+    else:
+        _biz_fail[host] = n
+        log.debug('[learn] %s 的 %s 真实请求失败 %d 次（达 2 次则换 IP）', host, ip, n)
+
+
+def _note_biz_ok(host: str) -> None:
+    '''真实请求成功时调用：清零失败计数。'''
+    prev = _biz_fail.pop(host, None)
+    if prev:
+        log.debug('[learn] %s 真实请求成功，失败计数 %d -> 0', host, prev)
 
 # 每个域名一把锁：同域名的 DoH 查询只跑一次，后到的等前一个结果。
 # 场景：预热线程和用户的首个请求几乎同时到达，不加锁会各查一次 DoH
@@ -186,7 +230,7 @@ def _base_context(cfg: Config) -> utls.SSLContext:
     return ctx
 
 
-def resolve_ips(host: str, cfg: Config, known: list[str] | None = None) -> list[str]:
+def resolve_ips(host: str, cfg: Config) -> list[str]:
     '''查域名的真实 IP（带进程内缓存）。
 
     【为什么要自己解析，而不是让系统去连？】
@@ -199,37 +243,28 @@ def resolve_ips(host: str, cfg: Config, known: list[str] | None = None) -> list[
     打在同一台边缘节点上（同一个 ray id），否则判定 token 无效。
     缓存 10 分钟就能保证“这一小段时间内都连同一批 IP”，
     不会自己在挑战过程中把同一个会话打到不同节点上。
-
-    known 用于预热：调用方已经用 DoH 查过一次 A 记录（为了判断该域名
-    是否只是后缀规则），传进来就不再重复查询，但仍会做「候选太少时
-    用系统 DNS 补」那一步，不牺牲候选多样性。
     '''
-    if known is None:
+    now = time.time()
+    cached = _ip_cache.get(host)
+    if cached and now - cached[0] < _IP_CACHE_TTL:
+        log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+        return cached[1]
+    # 单飞：同域名同时只让一个线程查 DoH，其余等它的结果
+    with _ip_lock(host):
+        # 双检：等锁期间可能已经有线程把缓存写好了
         now = time.time()
         cached = _ip_cache.get(host)
         if cached and now - cached[0] < _IP_CACHE_TTL:
             log.debug('IP 缓存命中 %s -> %s', host, cached[1])
             return cached[1]
-        # 单飞：同域名同时只让一个线程查 DoH，其余等它的结果
-        with _ip_lock(host):
-            # 双检：等锁期间可能已经有线程把缓存写好了
-            now = time.time()
-            cached = _ip_cache.get(host)
-            if cached and now - cached[0] < _IP_CACHE_TTL:
-                log.debug('IP 缓存命中 %s -> %s', host, cached[1])
-                return cached[1]
-            ips = _resolve_ips_fresh(host, cfg)
-            if ips:
-                _ip_cache[host] = (time.time(), ips)
-            return ips
-    ips = _resolve_ips_fresh(host, cfg, known)
-    if ips:
-        _ip_cache[host] = (time.time(), ips)
-    return ips
+        ips = _resolve_ips_fresh(host, cfg)
+        if ips:
+            _ip_cache[host] = (time.time(), ips)
+        return ips
 
 
 def _resolve_ips_fresh(
-    host: str, cfg: Config, known: list[str] | None = None
+    host: str, cfg: Config
 ) -> list[str]:
     '''多源解析：GitHub 域名三方并行取候选，其他域名走 DoH。
 
@@ -259,10 +294,10 @@ def _resolve_ips_fresh(
             ips.append(ip)
 
     t_a = time.time()
-    # 是否 GitHub 域名：决定用三方取候选 / 测速排序 / h2 预检。
-    # ★ linux.do / idcflare.com 目前已经很好，一律走原路径，不做任何额外改动。
-    is_gh = is_github_domain(host)
-    if is_gh:
+    # 是否 GitHub 域名：决定要不要上 meta / 内置段表这两个额外候选源。
+    # ★ linux.do / idcflare.com 走原路径，只查 DoH（不排序也不预检？
+    #   不——排序和预检现在对所有域名做，见下方）
+    if is_github_domain(host):
         # ★ 三方并行取候选，没有先后优先级：
         #   ① DoH 多端点  ② meta API  ③ 内置段表
         #   并行的好处：meta 可能因限流/网络受没几秒，不应该拖住其他两方。
@@ -316,9 +351,6 @@ def _resolve_ips_fresh(
                 counts.get('内置段表', '?'),
                 len(ips),
             )
-    elif known is not None:
-        # 预热已经查过 DoH，直接用（非 GitHub 域名保持原行为）
-        _add(known)
     else:
         try:
             _add(doh.addresses(host, cfg.endpoints_for(host)))
@@ -355,14 +387,17 @@ def _resolve_ips_fresh(
     #   内置段表里那批 45~70ms 的 Azure IP 会被直接截掉——正好把最快的扔了。
     #   全并发测速的耗时与候选数基本无关（总预算 rank_timeout 封顶），
     #   所以先排序不会更慢。
-    if is_gh and len(ips) > 1:
+    # ★ 测速排序对**所有域名**生效：一个域名可能返回多个 IP，
+    #   快的那个未必排在前面，而用户体感全看这个。
+    #   （三方取候选仍然只对 GitHub 做——meta / 内置段表对别的站点无意义。）
+    if len(ips) > 1:
         t_rank = time.time()
         ips = _rank_ips(ips, timeout=cfg.rank_timeout)
         log.debug(
             '[perf] 测速排序 %s %.0fms -> %s',
             host, (time.time() - t_rank) * 1000, ips,
         )
-    if is_gh and len(ips) > cfg.max_candidates:
+    if len(ips) > cfg.max_candidates:
         log.debug(
             '%s 排序后保留最快 %d 个（原 %d 个）',
             host, cfg.max_candidates, len(ips),
@@ -763,10 +798,15 @@ def open_tls(
                 continue
             raw: socket.socket | None = None
             try:
-                # 第 1 步：TCP 三次握手（connect_timeout 是建连超时）
+                # 第 1 步：TCP 三次握手。
+                # ★ 用更短的 tcp_connect_timeout：实测失败的候选绝大多数
+                #   卡在这一步（整段等满 3s），而能连上的中位只需 215ms。
+                #   坏 IP 快速滚开，后面的候选才有机会。
                 t_tcp = time.time()
-                raw = socket.create_connection((ip, port), cfg.connect_timeout)
+                raw = socket.create_connection((ip, port), cfg.tcp_connect_timeout)
                 t_connected = time.time()
+                # 第 2 步的超时单独用 connect_timeout：TLS 有 3.3% 的成功
+                # 握手需要 >1.5s（最大 6.6s），用 1.5s 会误杀它们。
                 raw.settimeout(cfg.connect_timeout)
 
                 # 第 2 步：TLS 握手。server_hostname 就是内层真实域名，
@@ -1172,7 +1212,16 @@ class _H2Session:
     MAX_STREAMS = 64
     # 空闲多久后就回收（秒）。读线程本身不会因空闲断开连接，
     # 由连接池根据这个值主动清理，避免白占 socket。
-    IDLE_TIMEOUT = 120.0
+    #
+    # ★ 从 120s 提到 3600s（1 小时）：建立一条 h2 会话要付
+    #   DoH 解析 + TCP + TLS + 预检，实测 2~6 秒，而用户浏览时
+    #   两次点击之间停一两分钟是常态——原来的 120s 会把连接白白扔掉，
+    #   下次访问又得重新握手。改成 1 小时后，同域名在一小时内再次访问
+    #   直接复用，只有连接真的断了（recv 返回空/异常 → _closed）才换。
+    # 仍保留上限的原因：Cloudflare 自己会关空闲连接，若上游静默断连
+    #   而我们没及时收到 FIN（NAT 超时/中间设备丢表），1 小时后清掉它
+    #   比无限期拿着一个可能已死的连接更安全。
+    IDLE_TIMEOUT = 3600.0
 
     def __init__(
         self, host: str, tls: ssl.SSLSocket, ip: str, ctx: utls.SSLContext, ech_ok: bool
@@ -1598,21 +1647,58 @@ class _H2Session:
         发数据也不关连接（半死状态），没有这个上限时消费方会永久阻塞在
         queue.get() 上——worker 就漏掉了（实测漏过一个 52 分钟的任务，
         期间同域名的其它请求一直在排队）。
+
+        ★ 流式请求的成败只能在这里判定：建会话时只等到「响应头」，
+          正文还没开始传。所以「HEAD 通但 GET 挂」的坏 IP 只有走到
+          这个生成器才会暴露——成功/失败的学习反馈都放在这里。
         '''
+        ok = False
+        sent = 0
+        t0 = time.time()
         try:
             while True:
                 try:
                     item = pending.queue.get(timeout=idle_timeout)
                 except queue.Empty:
+                    # 空闲超时可能是长轮询（Discourse 故意挂着），所以只记日志
+                    # 不判 IP 故障。这条日志对排查「页面卡住」很关键。
+                    log.debug(
+                        '[stream] %s 正文空闲超时 %.1fs（已收 %d 字节，可能是长轮询）',
+                        self.host, idle_timeout, sent,
+                    )
                     raise TimeoutError(
                         f'{self.host} 响应体空闲超时（{idle_timeout:g}s 无数据）'
                     ) from None
                 if item is None:
+                    ok = True
                     break
                 if isinstance(item, Exception):
+                    log.debug(
+                        '[stream] %s 正文传输中断（已收 %d 字节）: %s: %s',
+                        self.host, sent, type(item).__name__, item,
+                    )
                     raise item
+                sent += len(item)
                 yield item
+        except Exception as e:
+            # 正文传输报错：只要不是「空闲超时」，就是真故障，反馈到学习层。
+            # ★ 为什么排除 TimeoutError：那是本函数自己抛的空闲超时，
+            #   Discourse 的长轮询（/message-bus/poll）就是故意挂着不返回。
+            #   把它当成 IP 故障的话，linux.do 每开一个页面就会累计两次
+            #   「失败」，反过来把一个好好的 IP 剔掉。
+            if not isinstance(e, TimeoutError):
+                _note_biz_fail(self.host, self.ip)
+            raise
         finally:
+            # 正文完整传完：清零失败计数。
+            # ★ 提前退出（GeneratorExit / 消费方 break）时 ok=False，
+            #   既不记成功也不记失败，保持中性。
+            if ok:
+                log.debug(
+                    '[stream] %s 正文传完 %d 字节 耗时%.0fms ip=%s',
+                    self.host, sent, (time.time() - t0) * 1000, self.ip,
+                )
+                _note_biz_ok(self.host)
             if not pending.ended:
                 # 消费者提前退出（浏览器关页/断开）或空闲超时：
                 # ① 必须从 _pending 里摘掉：否则 inflight 永远 >0，
@@ -1684,102 +1770,20 @@ class _H2Pool:
         # 选流数最少的，把负载平摊到已有连接上
         return min(cands, key=lambda s: s.inflight)
 
-    def _new(self, host: str, ech_bytes: bytes | None) -> _H2Session:
-        '''新建一条 h2 会话，并对它做一次真实可用性预检。
+    @staticmethod
+    def _forget_learned(host: str) -> None:
+        '''丢掉该域名的学习记录与候选缓存（下次重新解析 + 测速）。'''
+        _good_ip.pop(host, None)
+        _ip_cache.pop(host, None)
+        _biz_fail.pop(host, None)
 
-        ★ 为什么必须预检：实测发现存在「半死」的 IP——TCP 和 TLS 都能
-          握手成功（140.82.113.4: TLS 469ms），但 h2 请求发出去没有任何响应
-          （4 秒超时）。open_tls 只验证到 TLS 层，挑不出这种连接，一旦选中
-          就会卡到 read_timeout（60s），用户看到的是「页面一直转、加载不出来」。
+    def _probe_head(self, host: str, sess: _H2Session) -> None:
+        '''轻量存活检查（HEAD），只在吞吐测速全失败时兜底用。
 
-          预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选，
-          最多试 cfg.probe_max_tries 次。
-        '''
-        # ① 先试「上次学到的 IP」：命中就能省掉解析 + 测速 + 多次预检。
-        #    实测同一域名在十分钟内用同一个 IP 都是通的。
-        learned = _good_ip.get(host)
-        if learned and time.time() - learned[0] < _GOOD_IP_TTL:
-            try:
-                tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=learned[1])
-                ech_ok = ech_effective(tls, host) if ech_bytes else False
-                sess = _H2Session(host, tls, ip, ctx, ech_ok)
-                if is_github_domain(host):
-                    self._probe(host, sess)
-                log.debug('[learn] %s 复用已学 IP %s', host, ip)
-                return sess
-            except Exception as e:  # noqa: BLE001
-                log.debug(
-                    '[learn] %s 已学 IP %s 失效: %s，重新学习',
-                    host, learned[1], type(e).__name__,
-                )
-                _good_ip.pop(host, None)
-
-        # ② 完整流程：最多两轮。第一轮用当前候选，全失败后清 IP 缓存
-        #    重新解析（会重新测速排序），再试一轮。
-        last: Exception | None = None
-        for round_no in range(2):
-            tried: set[str] = set()
-            for _ in range(max(1, self.cfg.probe_max_tries)):
-                try:
-                    tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, skip=tried)
-                except Exception as e:  # noqa: BLE001
-                    # open_tls 已试完这一批候选（含它自己的清缓存重解析）
-                    last = e
-                    break
-                # 没有下发 ECH 配置时（如 GitHub）证书本来就是真实域名，
-                # 不能用证书匹配来判断“ECH 生效”——那会误报成 ECH=是
-                ech_ok = ech_effective(tls, host) if ech_bytes else False
-                sess = _H2Session(host, tls, ip, ctx, ech_ok)
-                # ★ 预检只对 GitHub 做（它才有多 IP 可供替换）。
-                #   linux.do / idcflare.com 保持原行为，不多付一个 HEAD 往返。
-                if is_github_domain(host):
-                    t_probe = time.time()
-                    try:
-                        self._probe(host, sess)
-                    except Exception as e:  # noqa: BLE001
-                        # 预检失败：这个 IP 不服务这个域名，关掉换下一个
-                        tried.add(ip)
-                        sess.close()
-                        last = e
-                        log.debug(
-                            '[probe] %s %s 预检失败 %s: %s（耗时 %.0fms），换下一个',
-                            host, ip, type(e).__name__, e, (time.time() - t_probe) * 1000,
-                        )
-                        continue
-                    log.debug(
-                        '[probe] %s %s 预检通过 %.0fms',
-                        host, ip, (time.time() - t_probe) * 1000,
-                    )
-                # ★ 学到：这个 IP 对这个域名真的可用（握手 + 预检都过了）。
-                #   下次这个域名直接取它，省掉整条解析/测速/预检链路。
-                _good_ip[host] = (time.time(), ip)
-                log.debug('新建 h2 会话 %s (%s)', host, ip)
-                return sess
-            if round_no == 0:
-                # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
-                _ip_cache.pop(host, None)
-                log.debug('[learn] %s 首轮全失败，清 IP 缓存重新解析后重试', host)
-        raise RuntimeError(
-            f'{host} 连续 {self.cfg.probe_max_tries * 2} 次尝试均未建立可用会话: '
-            f'{type(last).__name__}: {last}'
-        )
-
-    def _probe(self, host: str, sess: _H2Session) -> None:
-        '''用一个 HEAD / 确认该 IP 真的在服务这个域名。
-
-        ★ 判据（按状态码，不能只看“有没有响应”）：
-          2xx / 3xx          → 健康
-          403 / 404 / 405    → 健康：服务器在服务这个域名，只是根路径
-                               没内容、不允许 HEAD、或需要认证
-          400 / 5xx          → **不健康**，抛异常让调用方换下一个
-
-        ★ 为什么 400 必须判失败（这是之前的真 bug）：
-          GitHub Copilot 的 Azure 入口（20.x / 57.x）会回 400 Bad Request
-          ——它明确拒绝服务普通 github.com 网页。旧判据是“收到响应就算
-          健康”，于是 400 也放行了，用户看到的就是整站 400。
-
-        成本：每个新会话多一个 HEAD 往返（实测 100~300ms）。
-        会话会被池化复用，所以这个成本只在新建连接时付一次。
+        ★ 为什么需要它：吞吐预检要发 GET 并读 64KB，网络拥塞时 10 个候选
+          可能全部超时。没有兜底的话就会出现「20 个候选均未建立会话」的 502——
+          但那些 IP 其实能连、只是慢。退一步用最便宜的 HEAD 确认
+          「这个 IP 在服务这个域名」，先把页面打开，不因测不出速度而完全不服务。
         '''
         resp = sess.request(
             host, '/', 'HEAD', None, None, timeout=self.cfg.probe_timeout
@@ -1788,15 +1792,418 @@ class _H2Pool:
         if status == 400 or status >= 500:
             raise RuntimeError(f'上游返回 {status}（这个 IP 不服务 {host}）')
 
+    def _race_candidates(
+        self,
+        host: str,
+        cands: list[str],
+        ech_bytes: bytes | None,
+        measure,
+        *,
+        tag: str,
+        first_wins: bool,
+        grace: float = 0.0,
+        early_stop: float | None = None,
+    ) -> list[tuple[float, str, _H2Session]]:
+        '''并发探测一组候选，返回 (score, ip, 会话) 列表；score 越小越好。
+
+        ★ 这是 _pick_fastest / _fallback_pick 的**共同骨架**：两者只差
+          「探测什么」和「何时停」，线程池 / 锁 / 快照 / 清理完全一样。
+          之前各写一份，改一处就得同步改两处，容易漏（实际已经漏过一次：
+          快照加锁只修了一边）。
+
+        参数：
+          measure      探测函数 (host, sess) -> score；抛异常视为不可用
+          tag          日志前缀，如 'pick' / 'fallback'
+          first_wins   第一个成功就停（兜底场景：能打开比最优重要）
+          grace        拿到第一个结果后再多等这么久，看有无更好的
+          early_stop   score 达到该值就停（已经够快，不必等剩下的）
+        '''
+        results: list[tuple[float, str, _H2Session]] = []
+        guard = threading.Lock()
+        done = threading.Event()
+        # 失败原因统计：区分「连不上」与「能连但测不出」，排查时一眼看出。
+        fails: dict[str, int] = {}
+        t_all = time.time()
+        log.debug('[%s] %s 开始并发探测 %d 个候选 %s', tag, host, len(cands), cands)
+
+        def work(ip: str) -> None:
+            sess: _H2Session | None = None
+            t0 = time.time()
+            try:
+                tls, rip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=ip)
+                ech_ok = ech_effective(tls, host) if ech_bytes else False
+                sess = _H2Session(host, tls, rip, ctx, ech_ok)
+                score = measure(host, sess)
+                with guard:
+                    if done.is_set():
+                        # 已经选完/到时，别把会话留下（否则泄漏）
+                        sess.close()
+                        sess = None
+                        return
+                    results.append((score, ip, sess))
+                    sess = None  # 所有权交给 results
+                    if first_wins or (early_stop is not None and score <= early_stop):
+                        done.set()
+                log.debug(
+                    '[%s] %s %s 通过（%.0fms，分数=%.0f）',
+                    tag, host, ip, (time.time() - t0) * 1000, score,
+                )
+            except Exception as e:  # noqa: BLE001
+                name = type(e).__name__
+                with guard:
+                    fails[name] = fails.get(name, 0) + 1
+                log.debug(
+                    '[%s] %s %s 失败（%.0fms）: %s: %s',
+                    tag, host, ip, (time.time() - t0) * 1000, name, e,
+                )
+            finally:
+                if sess is not None:
+                    sess.close()
+
+        pool = ThreadPoolExecutor(max_workers=min(len(cands), 12))
+        futs = [pool.submit(work, ip) for ip in cands]
+        # 硬上限：建连(tcp_connect_timeout)+预检(probe_timeout) 的最坏叠加再加余量
+        hard_cap = self.cfg.probe_timeout + 2.0
+        first_at: float | None = None
+        try:
+            while True:
+                now = time.time()
+                if results and first_at is None:
+                    first_at = now
+                    if grace > 0:
+                        log.debug(
+                            '[%s] %s 首个结果 %.0fms，再等 %.1fs 看有无更快的',
+                            tag, host, (now - t_all) * 1000, grace,
+                        )
+                if done.is_set():
+                    break
+                if first_at is not None and now - first_at >= grace:
+                    break
+                if now - t_all >= hard_cap:
+                    log.debug('[%s] %s 达硬上限 %.1fs，停止等待剩余候选',
+                              tag, host, hard_cap)
+                    break
+                if not any(not f.done() for f in futs):
+                    break
+                wait(futs, timeout=0.1, return_when=FIRST_COMPLETED)
+        finally:
+            done.set()
+            for f in futs:
+                f.cancel()
+            # wait=False：留弃的线程跑完后自己关会话，不阻塞主流程
+            pool.shutdown(wait=False)
+        # ★ 必须在 guard 内取快照：worker 只在「持 guard 且 done 未置位」时
+        #   才 append 并把 sess 置 None（认为所有权已交出）。若这里不加锁，
+        #   晚到的 worker 可能在主线程读完 results 后才 append，
+        #   那条会话就永远没人关 -> 泄漏。
+        with guard:
+            snapshot = list(results)
+        log.debug(
+            '[%s] %s 并发探测结束：成功 %d/%d，失败原因 %s，总耗时 %.0fms',
+            tag, host, len(snapshot), len(cands),
+            fails or '无', (time.time() - t_all) * 1000,
+        )
+        return snapshot
+
+    def _pick_fastest(
+        self, host: str, ips: list[str], ech_bytes: bytes | None
+    ) -> tuple[float, str, _H2Session] | None:
+        '''从候选里挑真实速度最快的一个，返回 (kbps, ip, 会话)。'''
+        cands = ips[: max(1, self.cfg.probe_top_n)]
+        if not cands:
+            return None
+        # 排序依据：预估下载 300KB 的总耗时 = TTFB + 300/吞吐。
+        # 用户感知的是「这一页要多久」，只看吞吐会忽略首字节延迟。
+        ref_kb = 300.0
+        kbps_of: dict[str, float] = {}
+
+        def measure(h: str, sess: _H2Session) -> float:
+            ttfb_ms, kbps = self._probe(h, sess)
+            kbps_of[sess.ip] = kbps
+            est = ttfb_ms + ((ref_kb / kbps) * 1000.0 if kbps > 0 else 0.0)
+            log.debug(
+                '[pick] %s %s TTFB=%.0fms 吞吐=%.0fKB/s 预估%.0fKB耗时=%.0fms',
+                h, sess.ip, ttfb_ms, kbps, ref_kb, est,
+            )
+            return est
+
+        found = self._race_candidates(
+            host, cands, ech_bytes, measure,
+            tag='pick', first_wins=False, grace=0.6, early_stop=900.0,
+        )
+        if not found:
+            log.debug('[pick] %s 无任何候选通过吞吐预检', host)
+            return None
+        found.sort(key=lambda x: x[0])
+        log.debug(
+            '[pick] %s 排名（预估%.0fKB耗时）: %s',
+            host, ref_kb,
+            ', '.join('%.0fms(%s)' % (sc, ip) for sc, ip, _ in found),
+        )
+        best = found[0]
+        for _, _, s in found[1:]:
+            s.close()
+        log.debug(
+            '[pick] %s 选定 %s（预估%.0fms / %.0fKB/s），已关掉其余 %d 条候选会话',
+            host, best[1], best[0], kbps_of.get(best[1], 0.0), len(found) - 1,
+        )
+        return kbps_of.get(best[1], 0.0), best[1], best[2]
+
+    def _fallback_pick(
+        self, host: str, ips: list[str], ech_bytes: bytes | None
+    ) -> tuple[float, str, _H2Session] | None:
+        '''吞吐测速全失败时的兜底：并发做 HEAD 存活检查，先成功的先用。
+
+        ★ 为什么必须并发：串行试 10 个候选，每个失败都要等满建连超时
+          （tcp 1.5s），实测一次兜底就要 16 秒，两轮下来建会话 40 秒，
+          用户看到的就是「页面卡死」。并发后只需等最快那个（~1.5s）。
+        ★ 为什么第一个成功就用：兜底场景下「能打开」比「最优」重要。
+        '''
+        cands = ips[: max(1, self.cfg.probe_top_n)]
+        if not cands:
+            return None
+
+        def measure(h: str, sess: _H2Session) -> float:
+            self._probe_head(h, sess)
+            return 0.0
+
+        found = self._race_candidates(
+            host, cands, ech_bytes, measure, tag='fallback', first_wins=True,
+        )
+        if not found:
+            return None
+        best = found[0]
+        for _, _, s in found[1:]:
+            s.close()
+        return best
+
+    def _try_learned(
+        self, host: str, learned: str, ech_bytes: bytes | None
+    ) -> _H2Session | None:
+        '''尝试复用「上次学到的 IP」，成功返回会话，失败返回 None 并清记录。
+
+        ★ 这里用 **HEAD 存活检查**而不是吞吐预检：这个 IP 是当初挑中时
+          已经量过吞吐的，现在只需要确认「它还活着」。若每次建连都重下
+          64KB，一个页面开十几个域名就是白白多传几百 KB。
+          真正变慢的情况由业务层 _biz_fail 负责纠正。
+        ★ 连接层失败（TCP 超时 / TLS 报错 / 连接被重置）**不重试**：
+          实测那类失败要等满超时，重试只是再白等一个超时。
+          只有「能连上但预检不过」才重试一次（瞬时 5xx / 网络抖动）。
+        '''
+        try:
+            tls, ip, ctx = open_tls(host, self.cfg, ech_bytes, only_ip=learned)
+        except Exception as e:  # noqa: BLE001
+            log.debug(
+                '[learn] %s 已学 IP %s 连不上（%s），不重试，直接重学',
+                host, learned, type(e).__name__,
+            )
+            self._forget_learned(host)
+            return None
+
+        ech_ok = ech_effective(tls, host) if ech_bytes else False
+        sess = _H2Session(host, tls, ip, ctx, ech_ok)
+        for attempt in range(2):
+            try:
+                self._probe_head(host, sess)
+                # 复用成功：失败计数清零。
+                _biz_fail.pop(host, None)
+                log.debug('[learn] %s 复用已学 IP %s', host, ip)
+                return sess
+            except Exception as e:  # noqa: BLE001
+                if attempt == 0:
+                    log.debug(
+                        '[learn] %s 已学 IP %s 预检首次失败（%s），再试一次',
+                        host, learned, type(e).__name__,
+                    )
+                    continue
+                log.debug(
+                    '[learn] %s 已学 IP %s 预检连续两次失败（%s），丢弃重学',
+                    host, learned, type(e).__name__,
+                )
+                sess.close()
+                self._forget_learned(host)
+                return None
+        return None
+
+    def _new(self, host: str, ech_bytes: bytes | None) -> _H2Session:
+        '''新建一条 h2 会话，并对它做一次真实可用性预检。
+
+        ★ 为什么必须预检：实测发现存在「半死」的 IP——TCP 和 TLS 都能
+          握手成功（140.82.113.4: TLS 469ms），但 h2 请求发出去没有任何响应
+          （4 秒超时）。open_tls 只验证到 TLS 层，挑不出这种连接，一旦选中
+          就会卡到 read_timeout（60s），用户看到的是「页面一直转、加载不出来」。
+
+          预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选。
+        '''
+        # ① 先试「上次学到的 IP」：命中就能省掉解析 + 测速 + 多次预检。
+        learned = _good_ip.get(host)
+        # ★ 入口全景：排查「为什么这个域名又慢了」时，一行就能看出
+        #   它是复用还是重学、上一个学习结果还在不在。只进文件不占控制台。
+        log.debug(
+            '[new] %s 开始建会话｜已学 IP=%s｜失败计数=%d',
+            host, learned or '无', _biz_fail.get(host, 0),
+        )
+        if learned:
+            sess = self._try_learned(host, learned, ech_bytes)
+            if sess is not None:
+                return sess
+
+        # ② 完整流程：最多两轮。第一轮用当前候选，全失败后清 IP 缓存
+        #    重新解析（会重新测速排序），再试一轮。
+        last: Exception | None = None
+        for round_no in range(2):
+            t_round = time.time()
+            try:
+                ips = resolve_ips(host, self.cfg)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                ips = []
+            if not ips:
+                last = last or RuntimeError(f'{host} 无法解析出任何候选 IP')
+                log.debug('[pick] %s 第%d轮：候选为空', host, round_no + 1)
+            else:
+                log.debug(
+                    '[pick] %s 第%d轮：候选 %d 个（TCP 延迟序前 %d 个参与吞吐测速）',
+                    host, round_no + 1, len(ips), min(len(ips), self.cfg.probe_top_n),
+                )
+                t_pick = time.time()
+                picked = self._pick_fastest(host, ips, ech_bytes)
+                if picked is None:
+                    # ★ 吞吐测速全军覆没时的兜底：退回最便宜的 HEAD 存活检查。
+                    #   没有这一步就会出现「20 个候选均未建立会话」的 502，
+                    #   而实际上那些 IP 能连、只是在当前网络下测不出速度。
+                    log.debug(
+                        '[pick] %s 吞吐测速未得出结果，退回 HEAD 存活检查兜底', host
+                    )
+                    picked = self._fallback_pick(host, ips, ech_bytes)
+                t_pick_ms = (time.time() - t_pick) * 1000
+                if picked is not None:
+                    kbps, ip, sess = picked
+                    prev = _good_ip.get(host)
+                    _good_ip[host] = ip
+                    _biz_fail.pop(host, None)
+                    if kbps > 0:
+                        log.debug(
+                            '[learn] %s 学到最优 IP %s（吞吐 %.0fKB/s，上一个: %s）',
+                            host, ip, kbps, prev or '无',
+                        )
+                    else:
+                        # 兜底路径：只验了存活，没量出吞吐
+                        log.debug(
+                            '[learn] %s 兜底选中 IP %s（仅存活检查，未测吞吐，上一个: %s）',
+                            host, ip, prev or '无',
+                        )
+                    log.debug(
+                        '[pick] %s 选 IP 耗时 %.0fms（含 %d 个候选并发测吞吐），'
+                        '本轮总耗时 %.0fms -> %s',
+                        host, t_pick_ms,
+                        min(len(ips), self.cfg.probe_top_n),
+                        (time.time() - t_round) * 1000, ip,
+                    )
+                    log.debug('新建 h2 会话 %s (%s)', host, ip)
+                    return sess
+                last = last or RuntimeError(
+                    f'{host} 候选均未能建立会话（吞吐测速 + HEAD 兜底均失败）'
+                )
+                log.debug(
+                    '[pick] %s 第%d轮：%d 个候选全部失败（耗时 %.0fms）',
+                    host, round_no + 1, min(len(ips), self.cfg.probe_top_n), t_pick_ms,
+                )
+            if round_no == 0:
+                # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
+                _ip_cache.pop(host, None)
+                log.debug('[learn] %s 首轮全失败，清 IP 缓存重新解析后重试', host)
+        # ★ 不要报“共 N 个候选”：实际参与数取决于该域名的解析结果
+        #   （linux.do 往往只有 2 个，GitHub 有 10+）。写死 probe_top_n*2
+        #   会让人以为试了 20 个，排查时反而被误导。
+        raise RuntimeError(
+            f'{host} 两轮候选均未建立可用会话（已含 HEAD 兜底）: '
+            f'{type(last).__name__}: {last}'
+        )
+
+    def _probe(self, host: str, sess: _H2Session) -> tuple[float, float]:
+        '''发一个小范围 GET，确认该 IP 在服务这个域名，并量出真实吞吐。
+
+        返回 (TTFB毫秒, 首块吞吐KB/s)；判失败则抛异常。
+
+        ★ 为什么不用 HEAD：HEAD 只验证到「有响应」这一层。实测同一时刻
+          不同 IP 的**下载吞吐**能相差 5.6 倍（255KB/s ~ 1430KB/s），
+          而 TCP 延迟却差不多——只看 HEAD 会把页面交给一个慢节点。
+        ★ 为什么带 Range 且只读到上限就关流：拿真实的首块吞吐，又不会把
+          500KB 页面整个拉下来。服务器忽略 Range 时，读到上限就主动关流
+          （reset），同样不会继续下载。
+        ★ 为什么取样 64KB 而不是 16KB：16KB 才几个 TCP 段，常常与响应头
+          同一批到达，算出来会接近无穷大（实测出现过 16000KB/s 的假值），
+          反而把慢 IP 当成快的。64KB 才能把快慢真正拉开。
+
+        判据（保持原逻辑）：
+          2xx / 3xx          → 健康
+          403 / 404 / 405    → 健康（只是根路径无内容/不允许/需认证）
+          400 / 5xx          → **不健康**，抛异常让调用方换下一个
+        '''
+        sample = 65536
+        t0 = time.time()
+        resp = sess.request(
+            host, '/', 'GET',
+            {'range': 'bytes=0-%d' % (sample - 1)}, None,
+            timeout=self.cfg.probe_timeout, stream=True,
+        )
+        status = resp.status
+        if status == 400 or status >= 500:
+            raise RuntimeError(f'上游返回 {status}（这个 IP 不服务 {host}）')
+        # ★ 不要因为 3xx 跨域就判失败。曾试过这条判据，实测会误杀：
+        #   raw.githubusercontent.com 的**根路径**本来就 301 -> github.com/，
+        #   同一 IP 访问 /owner/repo/branch/file 就是 200。只探 / 无法区分
+        #   “根路径合法重定向”和“入口不服务该 host”，反而把可用 IP 全筛没。
+
+        got = 0
+        t_ttfb = time.time()
+        it = resp.body_iter
+        if it is not None:
+            try:
+                for chunk in it:
+                    got += len(chunk)
+                    if got >= sample:
+                        break
+            finally:
+                # 显式关流（触发 _iter_body 的 finally -> reset_stream），
+                # 不把整页拉完。生成器一定有 close，但类型标注是 Iterator，
+                # 这里用 getattr 兼容。
+                close = getattr(it, 'close', None)
+                if close is not None:
+                    close()
+        t_end = time.time()
+
+        ttfb_ms = (t_ttfb - t0) * 1000
+        if got <= 0:
+            # 无正文（301 / 204 等）：量不了吞吐，交给调用方按「未知」处理。
+            log.debug(
+                '[probe] %s %s status=%s 无正文 TTFB=%.0fms',
+                host, sess.ip, status, ttfb_ms,
+            )
+            return ttfb_ms, 0.0
+        wire = max(0.001, t_end - t_ttfb)
+        kbps = (got / 1024.0) / wire
+        log.debug(
+            '[probe] %s %s status=%s %dB 吞吐=%.0fKB/s TTFB=%.0fms',
+            host, sess.ip, status, got, kbps, ttfb_ms,
+        )
+        return ttfb_ms, kbps
+
     def get(self, host: str, ech_bytes: bytes | None) -> _H2Session:
         '''取一条可用的 h2 会话；没有就（单飞）新建一条。
 
         流程：先试现有会话 → 没有则拿 per-host 锁 → 锁内再试一次
         （双检，避免等锁期间别人已经建好）→ 仍然没有才真的握手。
         '''
+        t0 = time.time()
         with self._lock:
             sess = self._pick_locked(host)
             if sess is not None:
+                log.debug(
+                    '[pool] %s 直接复用池中会话 ip=%s inflight=%d',
+                    host, sess.ip, sess.inflight,
+                )
                 return sess
         # 需要新建：用 per-host 锁做单飞。
         # 否则 6 个并发请求会各自去握手（400ms × 6），这正是首屏慢的原因。
@@ -1804,13 +2211,27 @@ class _H2Pool:
             with self._lock:
                 sess = self._pick_locked(host)
                 if sess is not None:
+                    log.debug(
+                        '[pool] %s 等锁后复用已有会话 ip=%s（等锁 %.0fms）',
+                        host, sess.ip, (time.time() - t0) * 1000,
+                    )
                     return sess
                 alive = [s for s in (self._sessions.get(host) or []) if not s.closed]
                 if len(alive) >= self.MAX_SESSIONS_PER_HOST:
                     # 已达上限且都已满流：暂用负载最小的，不再新建
                     if alive:
-                        return min(alive, key=lambda s: s.inflight)
+                        busy = min(alive, key=lambda s: s.inflight)
+                        log.debug(
+                            '[pool] %s 会话数达上限 %d，复用最空闲的 ip=%s inflight=%d',
+                            host, self.MAX_SESSIONS_PER_HOST, busy.ip, busy.inflight,
+                        )
+                        return busy
             sess = self._new(host, ech_bytes)
+            log.debug(
+                '[pool] %s 新建会话完成 ip=%s 总耗时 %.0fms（当前池内 %d 条）',
+                host, sess.ip, (time.time() - t0) * 1000,
+                len([s for s in (self._sessions.get(host) or []) if not s.closed]) + 1,
+            )
             with self._lock:
                 lst = [s for s in (self._sessions.get(host) or []) if not s.closed]
                 lst.append(sess)
@@ -1823,6 +2244,20 @@ class _H2Pool:
             if lst and sess in lst:
                 lst.remove(sess)
         sess.close()
+
+    def drop_host(self, host: str) -> None:
+        '''关掉并移除某域名下的所有会话。
+
+        用于「学习记录被剔除」时：如果只删 _good_ip 而不动池子，
+        _pick_locked 仍会返回旧 IP 的会话，pool.get 直接命中就绕过了
+        _new 的重新学习与预检，请求会继续打在已判定坏掉的 IP 上。
+        '''
+        with self._lock:
+            lst = self._sessions.pop(host, None) or []
+        for s in lst:
+            s.close()
+        if lst:
+            log.debug('[learn] %s 已丢弃池中 %d 条会话（跟学习记录一起重学）', host, len(lst))
 
 
 _pool: _H2Pool | None = None
@@ -1841,6 +2276,18 @@ def _get_pool(cfg: Config) -> _H2Pool:
             if _pool is None:
                 _pool = _H2Pool(cfg)
     return _pool
+
+
+def _pool_drop_host(host: str) -> None:
+    '''丢掉某域名下的全部会话（池未初始化时啥也不做）。
+
+    ★ 为什么需要它：学习记录被剔除时，如果只删 _good_ip 而不动池子，
+      _pick_locked 仍会返回旧 IP 的会话，pool.get 直接命中就绕过了
+      _new 的重新学习与预检，请求会继续打在已判定坏掉的 IP 上。
+    '''
+    pool = _pool
+    if pool is not None:
+        pool.drop_host(host)
 
 
 def warm(host: str, cfg: Config, ech_bytes: bytes | None) -> None:
@@ -1921,6 +2368,10 @@ def request(
     pool = _get_pool(cfg)
 
     last_err: Exception | None = None
+    # ★ 一次调用最多记 1 次失败：下面最多重试 3 次，若不限制，
+    #   单次访问就会把 0→1→2 直接逆到剔除阀值，变成「一次失败就换 IP」，
+    #   与「连续两次失败才换」的约定不符。
+    noted_fail = False
     for _ in range(3):
         sess: _H2Session | None = None
         try:
@@ -1928,6 +2379,11 @@ def request(
             resp = sess.request(
                 url_host, path, method, headers, body, cfg.read_timeout, stream=stream
             )
+            # ★ 流式请求不能在这里记成功：此时只拿到了响应头，正文还没传。
+            #   成败由 _iter_body 在正文真正传完（或失败）时反馈，
+            #   否则「HEAD 通但 GET 挂」的坏 IP 永远剔除不了。
+            if not stream:
+                _note_biz_ok(url_host)
             return resp, sess.ip, sess.ech_ok
         except TimeoutError as e:
             # ★ 超时不重试：Discourse 的长轮询就是故意挂着不返回，
@@ -1935,6 +2391,10 @@ def request(
             #   但必须丢掉会话：60 秒等不到响应说明这条连接已经不可靠，
             #   留着它会让后续请求继续复用、各耗 60 秒
             #   （实测 github.com 就是这样连着超时一串）。
+            #
+            # ★ 超时**不**记入业务失败：长轮询（Discourse 的
+            #   /message-bus/poll）就是故意挂住不回的，计入就会把好 IP
+            #   剔掉。真正的连接故障走下面的 OSError / H2Error 分支。
             if sess is not None:
                 pool.discard(sess)
             raise RuntimeError(f'{url_host} 请求超时: {e}') from e
@@ -1943,5 +2403,8 @@ def request(
             last_err = e
             if sess is not None:
                 pool.discard(sess)
+                if not noted_fail:
+                    _note_biz_fail(url_host, sess.ip)
+                    noted_fail = True
             continue
     raise RuntimeError(f'{url_host} 请求失败（重试后仍失败）: {type(last_err).__name__}: {last_err}')

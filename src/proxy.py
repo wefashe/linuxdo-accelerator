@@ -69,7 +69,6 @@ import h2.exceptions
 
 import ca
 import config
-import doh
 import instance
 import transport
 
@@ -1082,55 +1081,33 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
             pass
 
 
-# 预热哪些 GitHub 域名：只覆盖日常浏览真正会碰到的。
-# 不常用的（包管理 npm/maven/nuget、ghcr.io、copilot、marketplace、
-# registry-files、pkg-containers 等）不预热，等实际请求时按需解析，
-# 否则 31 个域名 × 约 2.5s 会把启动拖到一分多钟。
-_WARM_GITHUB_HOSTS = frozenset({
-    'github.com',                            # 主页/仓库/issue
-    'api.github.com',                        # 前端 API
-    'codeload.github.com',                   # 下载源码包 / git clone
-    'gist.github.com',                       # Gist
-    'raw.githubusercontent.com',              # README 图片与原始文件（linux.do 大量引用）
-    'avatars.githubusercontent.com',         # 头像（linux.do 页面大量引用）
-    'objects.githubusercontent.com',         # 附件/构建产物
-    'camo.githubusercontent.com',            # 图片代理
-    'user-images.githubusercontent.com',     # issue/pr 里的截图
-    'github.githubassets.com',               # 前端静态资源
-})
+# 启动预热的域名：只有这三个（用户指定）。
+# 其余域名——包括它们的子域（wiki.linux.do / api.github.com /
+# raw.githubusercontent.com ...）——在第一次被访问时按需解析 + 学最优 IP，
+# 之后直接取内存，不再付解析代价。
+_WARM_HOSTS = ('linux.do', 'github.com', 'idcflare.com')
 
 
 def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
-    '''启动后预热所有**能真正解析出地址**的接管域名。
+    '''启动后预热三个主域名的上游连接。
+
+    为什么只预热这三个：每个域名要付完整的「解析 + 测速 + 预检」代价，
+    全量接管域名（~26 个）都预热会把启动拖到一分多钟；
+    而子域首次访问时按需学习只多一瞬，用户几乎无感。
 
     本函数自己跑在 serve() 起的线程里，逐个域名串行处理；
     transport.warm 内部会开线程做握手，所以握手是并发的。
     为什么不再给每个域名单开线程：DoH 查询本来就按 endpoint 串行
-    （单连接），并发线程并不能提速，只会多 5 个短命线程。
-
-    先查 A 记录还有一个作用：githubusercontent.com / githubassets.com
-    这类只是**后缀规则**，本身没有 A 记录，硬预热会被系统 DNS 的
-    污染 IP 带偏，报一个没意义的证书错误。
+    （单连接），并发线程并不能提速，只会多几个短命线程。
     '''
-    for host in cfg.proxy_domains:
-        # ★ GitHub 子域一共 33 个，每个做三方获取 + 测速约 4 秒，
-        #   全预热会把启动拖到两分钟。只预热最关键的三个，
-        #   其余按需解析（结果缓存 10 分钟，实际体验无差别）。
-        if transport.is_github_domain(host) and host not in _WARM_GITHUB_HOSTS:
-            continue
+    for host in _WARM_HOSTS:
         try:
-            if transport.is_github_domain(host):
-                # ★ GitHub 必须走完整候选流程（DoH 多端点 + meta + 内置段表 + 测速排序）。
-                #   不能先调单端点的 doh.addresses 再传 known：那会把 1 个 IP
-                #   抢先写进缓存，后续真实请求命中缓存，三方优化全被绕过。
-                ips = transport.resolve_ips(host, cfg)
-            else:
-                # linux.do / idcflare.com：保持原路径不变
-                ips = doh.addresses(host, cfg.endpoints_for(host))
-                if ips:
-                    transport.resolve_ips(host, cfg, known=ips)
+            # ★ 必须走完整候选流程（GitHub 是三源，其他是 DoH + 测速 + 预检）。
+            #   不能先用单端点查一次再拿它去填缓存：那样后面的真实请求
+            #   会命中这份拿来的缓存，测速排序和预检全被绕过。
+            ips = transport.resolve_ips(host, cfg)
             if not ips:
-                log.debug('跳过预热 %s：无可用候选（可能只是后缀规则）', host)
+                log.debug('跳过预热 %s：无可用候选', host)
                 continue
             raw, _src = provider.get(host)
             transport.warm(host, cfg, raw)

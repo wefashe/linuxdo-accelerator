@@ -621,7 +621,16 @@ class Config:
     #   是串行等特——一个坏 IP 等 10 秒，用户就是“页面卡住”。
     #   现在解析阶段已经按延迟排过序，3 秒足够让正常 IP 建连
     #   （实测最快 60ms、最慢可用 IP 约 1.3s）。
+    #
+    # ★ 已拆分：本值现在只管 **TLS 握手**阶段（见 tcp_connect_timeout）。
     connect_timeout: float = 3.0
+    # TCP 三次握手的超时（秒）。★ 单独设得比 TLS 短：
+    #   实测失败候选里绝大多数是“TCP 就建不起来”（日志里整段卡满 3s），
+    #   而 TCP 一旦能连，实测中位 215ms、P99 1.3s，1.5 秒完全够。
+    #   而 TLS 阶段有 3.3% 成功握手需 >1.5s（最大 6.6s，多为 linux.do），
+    #   所以 TLS 仍用含余量的 connect_timeout。两者拆开后，
+    #   坏 IP 快速滚开、慢但可用的 IP 不被误杀。
+    tcp_connect_timeout: float = 1.5
 
     # ── h2 预检 ──────────────────────────────────────────────────
     # 新建 h2 会话后先发一个 HEAD / 确认这个 IP 真的在服务该域名。
@@ -629,7 +638,15 @@ class Config:
     # TLS 469ms 成功，h2 请求 4 秒超时），open_tls 只验证到 TLS 层挑不出来，
     # 一旦选中就会卡到 read_timeout（60 秒），用户看到的是页面一直转。
     probe_timeout: float = 2.0   # 单个候选的预检超时（秒）
-    probe_max_tries: int = 6     # 最多换几个候选（每个要付一次 TCP+TLS+HEAD）
+    # ★ 选 IP 的策略：先按 TCP 延迟排序，取前 N 个，再并发测**真实吞吐**，取第一。
+    #
+    # 为什么不能只按 TCP 延迟：实测同一时刻不同 IP 的下载吞吐能相差 5.6 倍
+    #   （255KB/s ~ 1430KB/s），而 TCP 延迟却差不多。只按延迟选会挑中
+    #   「TCP 快但下载慢」的节点，github.com 首页 537KB 就能从 0.7s 拖到 2.5s。
+    # 为什么要先取前 N 而不是全部：全部直接测吞吐太贵（几十个候选 × TLS 握手）；
+    #   而 TCP 延迟本身是个靠谱的粗筛，慢到连不上的已经被排到最后。
+    # 对所有域名生效（linux.do / idcflare / GitHub 一致）。
+    probe_top_n: int = 10
     # ★ 为什么是 2s / 6 次（之前是 3s / 3 次）：
     #   实测健康的 h2 预检只要 199~214ms，2 秒有 10 倍余量；
     #   而候选池有 14 个，只试 3 个太少——出现过“前 3 个都半死
@@ -741,7 +758,8 @@ def load_config() -> Config:
       用户要求「除了日志文件和证书文件，不允许额外生成文件在本地」。
       所以配置全部内置在 Config 的默认值里，按实测最优设置：
         - doh_endpoints：3 个端点（不同类型 IP 合并后候选更全）
-        - connect_timeout：3 秒（坏 IP 快速失败）
+        - connect_timeout：3 秒（TLS 握手超时）
+    - tcp_connect_timeout：1.5 秒（TCP 建连超时，坏 IP 快速滚开）
         - proxy_domains：49 个（linux.do / idcflare / GitHub 全站）
 
       代价：用户无法自己调参数。要改就改 Config 的默认值并重新打包。
