@@ -429,8 +429,27 @@ def toggle(cfg: config.Config) -> int:
         running, dirty, is_admin, is_dev,
     )
 
-    if running or dirty:
-        log.debug('决策：当前视为「已开启」—— 执行关闭并清理残留')
+    if running:
+        # ★ 已有实例在跑：不再「关闭」它。
+        #   把已经在跑的那个窗口提到前台，然后本进程退出。
+        #   关闭请用 --stop 或直接关那个窗口。
+        # ★ 刻意不弹窗：用户的意图就是「切过去」，窗口已经到眼前了，
+        #   再叠一个「加速已在运行」的对话框只是多余打扰（还会挡住刚置顶的
+        #   那个窗口）。提示只写日志。
+        log.debug('决策：已有实例在运行 → 置顶它并退出，不关闭')
+        if instance.request_focus(cfg):
+            log.info('加速器已在运行，已把它切换到前台')
+        else:
+            log.info(
+                '加速器已在运行，但它没有可置顶的窗口'
+                '（可能是 --quiet 子进程或 pythonw 启动）'
+            )
+        return 0
+
+    if dirty:
+        # ★ hosts 里有我们的块但没有实例在跑（上次被强杀）：清理残留。
+        #   这时没有实例可置顶，清理是唯一合理的动作。
+        log.debug('决策：hosts 有残留但无实例 → 清理残留')
         return stop(cfg, need_admin=True)
 
     if not is_admin:

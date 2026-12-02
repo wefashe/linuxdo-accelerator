@@ -184,6 +184,65 @@ def send_stop(cfg: config.Config) -> bool:
         return False
 
 
+def _focus_console() -> bool:
+    '''把本进程的控制台窗口恢复并提到前台。
+
+    ★ SetForegroundWindow 受 Windows 前台锁定限制：后台进程直接调用
+      可能被拒（只闪烁任务栏）。先 ShowWindow(SW_RESTORE) 激活窗口，
+      再尝试 SetForegroundWindow——前者对最小化的窗口基本一定成功，
+      所以即使后者被拒，窗口也已经回到屏幕上了。
+    ★ 没有控制台时（--quiet 子进程 / pythonw）GetConsoleWindow 返回 0，
+      这时返回 False，由调用方决定怎么提示。
+    '''
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        # 句柄必须按指针取值：默认 c_int 在 64 位下会截断
+        kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+        hwnd = kernel32.GetConsoleWindow()
+        if not hwnd:
+            log.debug('置顶：本进程没有控制台窗口，跳过')
+            return False
+        SW_RESTORE = 9
+        user32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
+        # ★ SetForegroundWindow 可能被前台锁定拒绝（返回 0）。这时窗口已被
+        #   SW_RESTORE 恢复到屏幕上，只是没抢到焦点——仍算成功（return True），
+        #   但日志要如实区分，否则排查“为什么没跳到前面”时会被误导。
+        if user32.SetForegroundWindow(ctypes.c_void_p(hwnd)):
+            log.debug('已把控制台窗口提到前台 hwnd=0x%X', hwnd)
+        else:
+            log.debug(
+                '控制台窗口已恢复，但 SetForegroundWindow 被前台锁定拒绝'
+                ' hwnd=0x%X（可能只闪烁了任务栏）',
+                hwnd,
+            )
+        return True
+    except (AttributeError, OSError) as e:
+        log.debug('置顶控制台失败: %s', e)
+        return False
+
+
+def request_focus(cfg: config.Config) -> bool:
+    '''请已运行的实例把它的窗口提到前台。
+
+    返回 True 表示对端确认已置顶。若它没有控制台窗口（返回 nohwnd），
+    这里也返回 False——调用方会给出“请看已经打开的那个窗口”的提示。
+    '''
+    token = _derive_token()
+    try:
+        with socket.create_connection(('127.0.0.1', control_port(cfg)), timeout=2) as s:
+            s.sendall(f'focus {token}\n'.encode())
+            s.settimeout(2)
+            return b'ok' in s.recv(64)
+    except OSError as e:
+        log.debug('发送置顶指令失败: %s', e)
+        return False
+
+
 def serve_control(cfg: config.Config, on_stop):
     '''启动控制端口监听，收到"停止"指令时调用 on_stop。
 
@@ -223,7 +282,11 @@ def serve_control(cfg: config.Config, on_stop):
     srv.listen(8)
 
     def loop() -> None:
-        '''收连接 → 验指令与令牌 → 合法 stop 就调 on_stop 并退出循环。'''
+        '''收连接 → 验指令与令牌 → 分派 stop / focus。
+
+        stop  ：调 on_stop（它会还原 hosts 并退进程），然后结束循环
+        focus ：把本进程的控制台窗口提到前台，不结束循环
+        '''
         while True:
             try:
                 conn, _ = srv.accept()
@@ -234,11 +297,20 @@ def serve_control(cfg: config.Config, on_stop):
                 line = conn.recv(256).decode('utf-8', 'replace').strip()
                 parts = line.split(' ', 1)
                 # 必须同时匹配指令和令牌：防止别的程序误发指令把加速器关掉
-                if len(parts) == 2 and parts[0] == 'stop' and parts[1] == token:
-                    conn.sendall(b'bye\n')
-                    log.info('收到停止指令，正在还原…')
-                    on_stop()
-                    return
+                if len(parts) == 2 and parts[1] == token:
+                    if parts[0] == 'stop':
+                        conn.sendall(b'bye\n')
+                        log.info('收到停止指令，正在还原…')
+                        on_stop()
+                        return
+                    if parts[0] == 'focus':
+                        # 新实例发现已有实例时发这条：把本窗口提到前台，
+                        # 而不是把加速关掉
+                        ok = _focus_console()
+                        conn.sendall(b'ok\n' if ok else b'nohwnd\n')
+                        log.debug(
+                            '收到置顶指令，结果=%s', 'ok' if ok else 'nohwnd（无控制台）'
+                        )
             except OSError:
                 pass
             finally:
