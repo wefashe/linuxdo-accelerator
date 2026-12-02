@@ -22,7 +22,9 @@ def _bootstrap() -> None:
 
 _bootstrap()
 
-from cli import main  # noqa: E402  —— 必须在 _bootstrap() 之后导入
+# 必须在 _bootstrap() 之后导入：它先把 src/ 挂到 sys.path，否则找不到 cli。
+# 下一行的 noqa 不是疏忽，是引导顺序决定的（见 _bootstrap 的说明）。
+from cli import main  # noqa: E402
 
 if __name__ == '__main__':
     raise SystemExit(main())

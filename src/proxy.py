@@ -106,7 +106,7 @@ def register_ctrl_handler(on_event) -> bool:
         def _dispatch(event: int) -> int:
             try:
                 return 1 if on_event(event) else 0
-            except Exception as e:  # 回调里绝不能把异常抛回 C 代码
+            except Exception as e:  # noqa: BLE001  回调里绝不能把异常抛回 C 代码
                 log.debug('[proxy] 控制台事件处理出错: %s', e)
                 return 1
 
@@ -1350,7 +1350,7 @@ def handle(conn: socket.socket, ctx: ssl.SSLContext, cfg: config.Config, provide
                 break
     except (ConnectionError, ValueError, OSError) as e:
         log.debug('[proxy] 连接结束 %s:%s: %s', peer[0], peer[1], e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         # 兵底：请求线程里任何未预料异常都不应该把 traceback 喷到用户面前，
         # 连一行 error 也不给——浏览器端已经有响应，用户看不到任何影响。
         # 完整堆栈只进文件。

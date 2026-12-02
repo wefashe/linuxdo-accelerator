@@ -449,7 +449,7 @@ def configure_logging(
             stream.close()
         try:
             h.close()
-        except Exception:  # 旧 handler 关不掉也不影响新配置，忽略
+        except Exception:  # noqa: BLE001  旧 handler 关不掉也不影响新配置，忽略
             pass
 
     # ② root 级别放到最宽。真正的过滤交给下面各个 handler 自己做。

@@ -1883,7 +1883,7 @@ class _H2Session:
                 #   放在 yield 之后，保证「尚未被取走的数据」不会提前换回窗口。
                 #   消费方 break / 提前退出时这里不执行，随后由 finally 重置流。
                 self._ack_data(pending, sid, len(item))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             # 正文传输报错：只要不是「空闲超时」，就是真故障，反馈到学习层。
             # ★ 为什么排除 TimeoutError：那是本函数自己抛的空闲超时，
             #   Discourse 的长轮询（/message-bus/poll）就是故意挂着不返回。
@@ -2920,7 +2920,7 @@ def warm(
                 '[warm] 已预热 %s 的上游连接（握手 %.0fms）',
                 host, (time.time() - t0) * 1000,
             )
-        except Exception as e:  # 预热失败不能影响主流程
+        except Exception as e:  # noqa: BLE001  预热失败不能影响主流程
             log.debug(
                 '[warm] 预热 %s 失败（%.0fms，将在实际请求时重试）：%s',
                 host, (time.time() - t0) * 1000, e,

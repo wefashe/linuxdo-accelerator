@@ -17,3 +17,19 @@ dependencies = [
 dev = [
     "pyinstaller>=6.22.3",
 ]
+
+[tool.ruff]
+# 与 pyright 的 100 列保持一致
+line-length = 100
+
+[tool.ruff.lint]
+# ★ 为什么显式列出（而不是用默认值）：
+#   main.py 的 `from cli import main` 必须在 _bootstrap() 之后才能执行
+#   （它先把 src/ 挂到 sys.path，否则 cli 模块根本找不到）。
+#   这天然违反 E402（模块级 import 不在文件顶部），所以那一行挂了
+#   `# noqa: E402`。
+#   ★ 但如果 E402 本身没被启用，那个 noqa 就是无效指令，Ruff 会报
+#     RUF100（unused noqa）——正是 IDE 里看到的那个提示。
+#   这里把它显式启用，既让 noqa 生效，也能拦住将来其他地方误把
+#   import 写到中间。
+select = ["E4", "E7", "E9", "F", "BLE"]
