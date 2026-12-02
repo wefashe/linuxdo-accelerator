@@ -47,11 +47,18 @@ import logging
 import os
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+# 仅供类型检查器/IDE 使用。TYPE_CHECKING 在运行时是 False，所以这一块
+# 不会真的导入，不影响下面“延迟到函数内部导入”的优化。
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+# cryptography 不在这里导入：它的二进制部分（cryptography._rust.pyd）有
+# 9.44MB，首次加载实测要 ~0.2 秒；而双击启动的主流程和 --status 都不签发证书。
+# 改成在用到的函数内部导入——import 系统会缓存，重复调用几乎零开销。
+# 签名里的类型注解不受影响：本文件开了 from __future__ import annotations，
+# 注解只以字符串保存，定义时不会求值。
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +82,7 @@ def _now() -> dt.datetime:
 
 def _write_key(path: Path, key: ec.EllipticCurvePrivateKey) -> None:
     '''把私钥以 PEM 写入磁盘。'''
+    from cryptography.hazmat.primitives import serialization
     # 不加密（NoEncryption）：程序要在无人值守启动时自己读私钥，
     # 给它再加密码就得把密码也存下来，等于把保护换成另一种明文。
     # 真正的保护是：私钥只放本机用户目录、目录权限 + 不要外传（见模块导读）。
@@ -89,6 +97,10 @@ def _write_key(path: Path, key: ec.EllipticCurvePrivateKey) -> None:
 
 def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
     '''确保根 CA 存在，返回 (证书路径, 私钥路径)。'''
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert_path, key_path = cert_dir / CA_CERT, cert_dir / CA_KEY
     if cert_path.exists() and key_path.exists():
@@ -158,6 +170,10 @@ def ensure_ca(cert_dir: Path) -> tuple[Path, Path]:
 
 def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None = None) -> tuple[Path, Path]:
     '''按域名集合签发叶子证书（缺省不为每个请求单独签，域名变了才重签）。'''
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
     ca_cert_path, ca_key_path = ensure_ca(cert_dir)
     cert_path, key_path = cert_dir / SERVER_CERT, cert_dir / SERVER_KEY
     stamp = cert_dir / SERVER_STAMP
@@ -210,6 +226,8 @@ def ensure_server_cert(cert_dir: Path, domains: list[str], listen_ip: str | None
 
 def ca_fingerprint(cert_dir: Path) -> str:
     '''返回根 CA 的 SHA-256 指纹（供用户核对）。'''
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
     cert_path, _ = ensure_ca(cert_dir)
     cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
     return cert.fingerprint(hashes.SHA256()).hex().upper()
@@ -237,6 +255,8 @@ def _run_certutil(args: list[str]) -> tuple[int, str]:
 
 def _ca_thumbprint(cert_dir: Path) -> tuple[Path, str]:
     '''返回 (CA 证书路径, SHA-1 指纹)。certutil 按指纹查找最可靠。'''
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
     cert_path, _ = ensure_ca(cert_dir)
     cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
     # 这里的 SHA-1 **不是用来签名**，而是当“证书库里的索引键”：
