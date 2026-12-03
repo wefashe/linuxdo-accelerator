@@ -1,16 +1,33 @@
 # plan.md — 功能全景 · 实现原理 · 迭代计划
 
-## 0. 文档优先规则（硬性流程）
+## 0. 工作流程（硬性规则）
 
-本文件是本项目**功能与实现的唯一权威描述**。流程要求：
+本文件是本项目**功能与实现的唯一权威描述**。文档分工：`README.md` 面向人类开发者
+（简介、环境搭建、卖点与用法）；本文件是功能与实现的单一事实来源；`AGENTS.md`
+是 AI 协作约定与硬性约束。每次任务按以下顺序执行，缺一不可：
 
-1. **先改文档，再写代码**：任何新增功能、功能变更、行为调整（包含超时/候选数等
-   参数语义变化），必须先在本文对应章节写清「要做什么、为什么、影响哪些模块、
-   怎么验收」，然后才能改 `src/`。
+1. **方案先行，用户确认**：任何新增功能、功能变更、行为调整（包含超时/候选数等
+   参数语义变化）之前，先用通俗中文写清「要做什么、为什么、影响哪些模块与用户
+   可见行为、怎么验收」，更新到本文对应章节；**用户明确同意后才动 `src/`**。
 2. **改完代码回填文档**：实现与文档不一致时以文档为准修正代码，或同步修订文档并
-   在「变更记录」里写明原因；不允许长期存在"代码这样、文档那样"。
+   在「变更记录」里写明原因；不允许长期存在「代码这样、文档那样」。
 3. **删除功能同样先改文档**：注明删除原因与替代方案，避免后来者重新加回来。
 4. **验收必须可复现**：每条功能点都要有可执行的验收方式（命令、观察点）。
+5. **改完代码必复查**：逐项核对影响范围是否符合预期、是否波及其它功能、关键逻辑
+   是否有讲原因的中文注释、关键路径是否有日志、是否留下死代码或无效代码。
+6. **关键路径留日志**：连接、握手、重试、回退、错误、状态切换等关键位置必须写入
+   日志文件，格式与字段遵循 §2.1「日志（一条日志，两种读者）」；日志要让 AI 与
+   维护者只看日志就能定位问题，文案写清「发生了什么、对象是谁、下一步会怎样」。
+7. **收尾清现场**：任务完成前删除本次产生的临时文件、临时目录与调试脚本，
+   `git status` 只保留有意交付的改动。
+
+### 阅读指引
+
+| 目的 | 先读 |
+| --- | --- |
+| 第一次接触项目 | §1 总览 → §2 对应模块 → §4 已知缺口 |
+| 准备改代码 | §0 工作流程 → `AGENTS.md` §5 改动定位 → 对应模块章节 → §4.1 |
+| 改完复查 | §0 第 5 条 → §2.1 日志格式 → §6 追加变更记录 |
 
 ---
 
@@ -46,7 +63,7 @@ Cloudflare / GitHub / jsDelivr
 | 路径 | 适用域名 | 手段 | 依赖 |
 | --- | --- | --- | --- |
 | ① ECH 隧道 | `linux.do`、`idcflare.com` 家族 | DoH 取 HTTPS RR 里的 ECHConfigList，交给 utls 放进 ClientHello；外层 SNI 伪装成 `public_name`（实测 `cloudflare-ech.com`） | `utls`（BoringSSL） |
-| ② 明文 SNI 直连 | GitHub 系 | DoH 取真实 IP（多端点合并 + meta API 段表），明文 SNI 握手；只解决 DNS 污染 | `doh` + `transport` |
+| ② 明文 SNI 直连 | GitHub 系 | DoH 多端点 + GitHub meta API + 内置段表**三源合并**，测速后择优；明文 SNI 握手，只解决 DNS 污染 | `doh` + `transport` |
 | ③ 镜像重写 | `raw.githubusercontent.com` | 转发前把 URL 改写到 jsDelivr 入口（`testingcf` / `gcore` / `fastly`） | `proxy._rewrite_mirror` |
 
 判定入口：`proxy._fetch_upstream()`。**这是新增站点支持时必须先想清楚的地方。**
@@ -54,10 +71,21 @@ Cloudflare / GitHub / jsDelivr
 ### 1.4 模块依赖（单向，无环）
 
 ```text
-main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, proxy}
-                                    proxy.py → transport.py → {doh, ech, config}
-                                    config.py （最底层，被所有模块引用）
+main.py      → cli.py
+cli.py       → {toggle, ca, doh, ech, hosts, notice, transport, config}
+toggle.py    → {proxy, ca, hosts, instance, notice, elevate, config}
+proxy.py     → {transport, ca, instance, config}
+transport.py → {doh, config}
+config.py    → {doh, ech}
+hosts.py     → elevate
+instance.py  → config
+ca / doh / ech / elevate / notice：无内部依赖
 ```
+
+- `config` 不是最底层：它依赖 `doh`（查 HTTPS RR）与 `ech`（解析配置）。
+  因此 `ech` 只被 `config` 使用，`transport` 不直接依赖 `ech`。
+- `cli` 对 `toggle` 是函数内延迟导入（`_run` 按子命令分发），运行时仍算依赖。
+- 新增依赖前先确认方向：任何反向边或环都会破坏「底层模块不感知上层」的约定。
 
 `src/` 是平铺模块而非包，模块间用绝对导入；入口 `main.py` 负责把 `src/`
 挂到 `sys.path`。
@@ -98,6 +126,7 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 - `configure_logging()` 可重复调用：先摘掉全部旧 handler（并 close 旧异步流），再按新参数重建——
   打包后 `AllocConsole()` 新开窗口时需要把日志重新绑到新流上。
 - `hpack` / `h2` 压到 WARNING，否则一次请求几千行帧日志会淹没业务日志。
+- 文件日志创建失败（`OSError`，如目录只读/磁盘满）只记 debug，退化为纯控制台，不阻断启动。
 - `milestone(step, total, stage, **kv)` 固定输出 `[milestone] n/N 阶段: k=v`，双击路径 7 步、
   `start` 子命令 4 步（两套编号），`Select-String '启动里程碑'` 可串起整条启动链。
 
@@ -111,8 +140,9 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 | `raw_direct_first` | `False` | 默认镜像优先；`?token=` 链接强制直连 |
 | `raw_direct_timeout` | `15.0` | raw 直连超时（半死 Fastly IP 不能等 60s） |
 | `raw_mirrors` | testingcf / gcore / fastly | jsDelivr 三个入口，按序尝试 |
-| `proxy_domains` | 49 个 | hosts 精确匹配，子域必须逐个列出 |
+| `proxy_domains` | 49 个 | linux.do / idcflare 家族、GitHub 主域与常用子域、`ghcr.io`、`githubstatus.com`、`api.githubcopilot.com`、4 个 `*.pkg.github.com`；hosts 精确匹配，子域必须逐个列出 |
 | `listen_host` / `listen_port` | `127.211.73.84` / `443` | 不用 127.0.0.1，避开本地软件抢端口 |
+| `hosts_ip` | `None` | hosts 指向的 IP；空则用 `listen_host`（`0.0.0.0` / `::` 会替换为 `127.0.0.1`） |
 | `ech_cache_ttl` | `3600` | ECH 配置缓存 |
 | `connect_timeout` / `tcp_connect_timeout` | `3.0` / `1.5` | TLS 握手 / TCP 建连超时（拆开的原因见 §3） |
 | `probe_timeout` / `probe_top_n` | `2.0` / `15` | h2 预检单候选超时 / 第一轮探测个数 |
@@ -120,9 +150,11 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 | `read_timeout` | `60.0` | 必须比握手大：Discourse 长轮询会故意挂几十秒 |
 | `verify_upstream` | `True` | 不关上游证书校验 |
 | `control_port` | `47823` | 控制通道 |
-| `github_meta_*` | 启用 / TTL 24h / 最多 16 个 / 主流程等 1.5s | GitHub IP 段来源之一（后台抓取预算 6s） |
+| `github_meta_*` | 启用 / TTL 24h / 最多 16 个 / 主流程等 1.5s + 0.3s | GitHub IP 段来源之一（后台抓取预算 6s） |
 
-- `endpoints_for(host)`：GitHub → 权威 + 专用；其它 → **只用权威**。
+- `endpoints_for(host)`：GitHub → 权威 + 专用；其它 → **只用权威**。GitHub 的判定基准是
+  `GITHUB_SUFFIXES` 三个后缀（`github.com` / `githubusercontent.com` / `githubassets.com`）；
+  `ghcr.io`、`githubstatus.com`、`api.githubcopilot.com` 虽被接管，但只用权威端点。
 - `hosts_target`：`0.0.0.0` / `::` / 空 → `127.0.0.1`（通配地址写进 hosts 会导致所有站点打不开）。
 - `matches(host)`：后缀匹配但要求「全等」或「以 `.规则` 结尾」，防 `notlinux.do` 误判。
 - `domain_groups()`：按最短父域名分组，仅用于日志／`status` 展示。
@@ -135,8 +167,13 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 2. 查目标域名 HTTPS RR。
 3. 查 `ech_fallback_domain`（仍用**原 host** 选端点）：CF 全球边缘共用同一组密钥，
    实测 linux.do 与 jsdelivr.com 的 ECHConfigList 逐字节相同。
-4. 用过期的旧缓存兑底（宁旧不无）。
+4. 用过期的旧缓存兜底（宁旧不无）。
 
+- **第③级的真实触发条件**：只有目标域名查询抛出解析错误（`ValueError`）时才会回退。
+  网络超时 / HTTP 错误会被 `doh.https_record` 吞成 `None`，上层当成「确认无 ECH」写入
+  否定缓存（600s），不会查备用域名。这个语义把「查询失败」与「确实没有 ECH」合并了，
+  与「DoH 挂了就走备用」的直觉不同，见 §4.1。
+- `describe(host)`：`ech` 子命令使用的可读摘要；解析失败只影响显示，不会让命令崩掉。
 - 单飞锁 `_ech_lock(host)`：同域名并发首访只一个线程查 DoH，其余等锁后重查缓存；
   `use_cache=False` 时强制刷新、不占锁。
 - 缓存值三态：`None` 未缓存/已过期、`b''` 否定缓存、`bytes` 真实配置；**直接存 bytes**（早期的 base64 只是磁盘格式遗留）。
@@ -153,9 +190,9 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 | `build_query(name, qtype)` | 手写查询报文：头部 12 字节（ID 固定 `0x1234`、标志 `0x0100` 即 RD=1、问题数 1）、qname 长度前缀编码、qtype + qclass=IN |
 | `parse_records(buf)` | 校验 RCODE=0，跳过问题区，按「类型/类/TTL/rdlen」切出答案数据 |
 | `parse_https(rdata)` | 解析 HTTPS RR：优先级、target、参数键 1=alpn / 4=ipv4hint / 5=ech / 6=ipv6hint |
-| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=6.0`；连接类错误重试一次，超时不重试 |
-| `https_record(name, endpoints)` | **只问 `endpoints[0]`**，不并发、不回退，解析失败返回 `None` |
-| `addresses(name, endpoints, qtype, want, total_timeout, multi)` | `multi=False` 只问首端点；`multi=True` 并发全部端点、合并去重、够 `want` 个提前返回 |
+| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=6.0`；连接类错误重试一次，超时不重试；HTTP 非 200 抛 `RuntimeError`，不重试 |
+| `https_record(name, endpoints)` | **只问 `endpoints[0]`**，不并发、不回退；查询失败返回 `None`，报文解析错误（`ValueError`）向上抛；多条 HTTPS 记录取第一条 |
+| `addresses(name, endpoints, qtype, want, total_timeout, multi)` | 默认 `want=3`、`total_timeout=5.0`；`multi=False` 只问首端点、异常直接上抛；`multi=True` 并发全部端点、单点失败仅 debug、够 `want` 个提前返回、全败抛 `RuntimeError`、总超时后返回已收集候选 |
 
 **实现要点**
 
@@ -167,6 +204,7 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
   返回健康连接入池、超出上限直接 `close()`；出错时按单条或整池丢弃。
 - 请求头必须同时带 `Content-Type` 与 `Accept: application/dns-message`，
   否则服务端可能返回 HTML 错误页。
+- HTTPS RR 参数段解析遇到越界时静默 `break`，丢弃后续参数（不抛错），这是刻意的容错。
 - `multi=True` 只给 GitHub 用：`github.com` 的 A 记录只返回 1 条，且不同 DoH 给出的 IP
   不同（权威端点给 140.82.x，`doh.pub` 给 20.x）。linux.do / idcflare **绝不能**用
   `doh.pub` / `alidns`，实测返回 Facebook 段污染 IP（`157.240.3.50`、`31.13.85.169`），
@@ -195,11 +233,12 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 
 - 只认版本 `ECH_VERSION = 0xFE0D`（RFC 9849）。其它版本号跳过。
 - 内容布局：`config_id(1) | kem_id(2) | pk_len(2) | public_key | cs_len(2) | cipher_suites | max_name_len(1) | name_len(1) | public_name | extensions`。
-  每一步都先读长度再校验剩余字节，越界即抛 `ValueError`。
+  越界校验并不完全对称：`public_key` 越界会抛 `ValueError`；`cipher_suites` 声称长度超出
+  剩余字节时切片静默截断，后续报「缺少 public_name 段」（错误信息会误导，见 §4.1）。
 - 容错策略：单条配置解析失败只 `log.debug` 跳过，**不整体失败**——一条畸形数据不该让程序
   失去全部 ECH 能力（等价于直接断网）。
 - 例外：`public_name` 长度越界时刻意**不**抛错（切片自然截断），让上层握手明显失败，
-  比丢掉整条配置更容易定位。
+  比丢掉整条配置更容易定位。`parse_list` 对「条目长度与声称不符」的配置只跳过该条。
 - 真正被用到的字段只有 `public_name`（外层伪装 SNI）与 `public_key`；
   `cipher_suites` / `kem` 仅用于打印。
 
@@ -225,6 +264,14 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 | 冷却 | `_fail_until`，10s | 网络全断时避免每次刷新都白等 7~10s |
 | 单飞锁 | `_ip_lock(host)` | 预热与首个请求同时到达时不重复查 DoH |
 
+- **系统 DNS 兜底**：DoH 候选不足 2 个时，用 `socket.getaddrinfo` 补充候选（结果可能被污染，
+  只作为额外候选参与后续测速/预检）；DoH 失败本身只记 debug。
+- **排除本机地址**：候选会过滤 `listen_host` 与 `hosts_target`，防止 hosts 生效后系统 DNS
+  返回本代理自身造成自我连接。
+- **业务失败记账**：只有失败 IP == 当前 `_good_ip` 才计数；超时类错误不计数；流式提前退出
+  成功/失败都不记。连续 2 次才剔除，并同时清 IP 缓存与同 host 会话。
+- **冷却快速失败**：`_fail_until` 命中时 `_new` 直接抛 `RuntimeError`，不跑探测。
+
 **GitHub 三源并行（无优先级，合并去重后统一测速）**
 
 1. DoH 多端点并发（`multi=True`）；
@@ -239,6 +286,9 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
   小段（/28）取前 N 个。
 - 顺序是**先测速排序再按 `max_candidates` 截断**（否则 meta 的慢 IP 会把 45~70ms 的截掉）。
 - `_rank_ips`：全部候选一次性并发（上限 32），总预算 `rank_timeout + 0.5s`，未完成按不可用排最后。
+- meta 来源内部：先 DoH 解析 `api.github.com`（`want=2`），再用**系统 `ssl`**（非 utls 指纹）
+  请求 `/meta`（8MB 上限、UA 为 `linuxdo-accelerator`）；因此 meta 失败也可能是解析失败。
+- 内置段表每域名默认采样上限 24，按段均分；大段（前缀 ≤ /24）跳 /24 取 `.2`，小段取前 N 个。
 
 **`open_tls`**
 
@@ -254,12 +304,19 @@ main.py → cli.py → toggle.py → {ca, hosts, instance, notice, elevate, prox
 chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 0」（后者不能等连接关闭）；
 解压 gzip / deflate（含 raw deflate 回退）/ brotli（未安装则透传），**解不开必须报错**（不能把半截压缩数据当 200）。
 
+**资源上限**：响应头 1MB、响应体 64MB（`MAX_RESPONSE_BODY`），h1/h2、流式/非流式都检查；
+h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他请求被流控卡死。
+
 **HTTP/2 会话（`_H2Session`）**
 
 - 并发模型：发起线程持 `_state_lock` 分配 stream 并登记 → 锁外等 Event；**唯一读线程**收帧分发；
   `_send_lock` 单独串行化 socket 写（避免帧字节交错）。
 - `MAX_STREAMS=64`；`IDLE_TIMEOUT=3600s`（建会话 2~6s，120s 会把连接白扔）。
 - 窗口：流 1MB / 连接 16MB（默认 64KB 在 200ms RTT 下只相当于约 320KB/s）。
+- 压缩语义：h2 请求主动声明 `accept-encoding: gzip, deflate`；流式响应把压缩字节原样透传
+  并保留 `content-encoding`，非流式响应解压后剔除该头；未知编码（如 zstd）原样透传。
+- 发送侧：请求体按发送窗口切帧；窗口耗尽时锁外等 `WINDOW_UPDATE`（单次最多 5s），
+  总超时抛 `TimeoutError`；发送失败会撤销登记并 reset 流，避免留下半个请求。
 - 流式背压：读线程**收到不 ack**、数据入队；消费方取走后才由 `_ack_data` 归还窗口。
   队列可以无界，因为未确认数据受接收窗口约束。
 - `_iter_body` 空闲超时防止 worker 永久阻塞；`TimeoutError` **不**计入业务失败（长轮询是故意的）。
@@ -276,6 +333,8 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
   样本 <1KB 视为不可测；取样 64KB 而非 16KB（否则常与响应头同批到达、算出假高吞吐）。
 - Fastly-only 域名走 `_pick_fastly_only`：按 TCP 延迟序逐个试，只做 HEAD，跳过吞吐探测。
 - `_fallback_pick`：吞吐测速全失败时并发 HEAD，**第一个成功就用**。
+- HEAD 兜底跳过条件：≥90% 候选卡在 connect 层（`_all_connect_failed`）时跳过；
+  第 1 轮候选数 > `probe_top_n` 时直接进第 2 轮，不跑 HEAD 兜底。
 
 **`_new` 两轮建会话**
 
@@ -285,8 +344,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - 全失败入 10s 冷却并清学习记录；报错文案不写「共 N 个候选」（实际数量随域名变化，会误导）。
 - `_spawn_bg_rank`：快速启动后后台再测剩余候选，显著更快（>1.25 倍）才更新 `_good_ip`，
   只在当前会话空闲回收后的**下一条**会话生效。
-- 池：每 host 最多 4 条会话、按 inflight 最小选；建会话走 per-host 单飞锁；
-  `drop_host` 必须与学习记录一起清（否则池里旧会话绕过重学）。
+- 池：每 host 最多 4 条会话、按 inflight 最小选；取用时顺手回收 closed 或
+  idle ≥ 3600s 且 inflight == 0 的会话；已达上限且全部满流时复用最空闲的一条，不排队新建。
+  建会话走 per-host 单飞锁；`drop_host` 必须与学习记录一起清（否则池里旧会话绕过重学）。
 
 **`request`**
 
@@ -294,6 +354,23 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - 最多重试 3 次；**超时不重试**（长轮询会把 60s 放大成 180s）但要丢弃会话；
   一次调用最多记 1 次业务失败（否则一次访问就连跳两格、直接剔除）。
 - 流式成功不在 `request` 里记，成败由 `_iter_body` 回填。
+
+**日志前缀（DEBUG，只进文件）**
+
+| 前缀 | 含义 |
+| --- | --- |
+| `[learn]` | 学习记录 / 业务失败计数 / 剔除 |
+| `[pick]` | 候选测速与排序 |
+| `[probe]` | h2 预检结果 |
+| `[perf]` | 解析 / 握手 / 测速的分段耗时 |
+| `[sources]` | GitHub 三源贡献统计 |
+| `[rank]` / `[bg-rank]` | 前台 / 后台测速排序 |
+| `[fallback]` | HEAD 兜底 |
+| `[stream]` | 流式传输 |
+| `[new]` | 建会话入口与两轮流程 |
+| `[pool]` | 会话池 |
+| `[meta]` | meta API |
+| `[tls]` / `[doh]` / `[dns]` / `[warm]` / `[h2]` | TLS / DoH / 系统 DNS / 预热 / h2 |
 
 ### 2.5 src/proxy.py — 本地 TLS 终结代理（核心调度层）
 
@@ -312,11 +389,13 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 | raw + 含 `?token=` | **只直连**，绝不发给镜像（镜像访问不到私有仓库，且会把短期凭据外泄） |
 | raw 无 token | `raw_direct_first=False` 镜像优先、全挂才直连；`True` 相反 |
 
-- raw 直连的响应若为 3xx（“该 IP 不服务 raw”）或 5xx，视为不可用 → 换路；
-  4xx 保留真实语义（token 过期 / 文件不存在）。
+- raw 直连：`_RAW_UNUSABLE_REDIRECTS` 含 301/302/303/307/308 与 5xx 视为不可用 → 换路；
+  **304 豁免并透传**（条件请求的正常语义，说明该 IP 确实服务此 host）；4xx 保留真实语义。
+  放弃流式响应时必须显式 `close()` 上游 body 迭代器，否则要等 GC 才 reset。
 - `_rewrite_mirror`：`/<u>/<r>/<b>/<path>` → `/gh/<u>/<r>@<b>/<path>`；
   **已知局限**：分支名含 `/` 时无法区分分支与路径（raw URL 本身有歧义）。
-- `_prefetch`：ECH 与 IP 解析并行（实测 ECH 600ms、解析 272ms），
+- `_prefetch`：ECH 与 IP 解析并行（实测 ECH 600ms、解析 272ms），线程池 `max_workers=4`；
+  解析结果最多等 8.0s、失败静默；总耗时 >50ms 才记日志（防缓存命中时刷屏）。
   解析结果只是「顺手填缓存」，失败由 `transport.request` 自己报错。
 
 **HTTP/1.1 服务端**
@@ -325,7 +404,10 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - body：chunked 严格解析（非法长度直接报错，**不能 break**——静默丢字节会让 keep-alive 下一请求错位；
   结束块后的 trailer 必须吃干净）；`Content-Length` 非法/负数直接拒绝连接；上限 `MAX_H1_BODY=16MB`。
 - `keep_alive`：HTTP/1.1 默认保持、HTTP/1.0 默认关闭（默认值相反，极易踩坑）。
-- 回写时剔除逐跳头并**重算 Content-Length**（body 可能被改写）。
+- 回写时剔除逐跳头并**重算 Content-Length**（body 可能被改写）；响应头用 latin-1 +
+  `errors='replace'` 回写，非 latin-1 字节（如中文 Location）会变成 `?` 但不断连接。
+- 未知 host 返回 421 后断开；转发失败不造响应，直接断 TCP（浏览器显示自己的错误页）；
+  h1 转发走非流式路径（响应一次性回写）。
 
 **HTTP/2 服务端（浏览器 → 本地）**
 
@@ -342,19 +424,32 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - 上游没有任何响应时 **reset 流**而不是自造 502 页面：让浏览器显示自己的「无法访问此网站」，
   页面上不留代理痕迹；只有「域名未接管 → 421」「内部错误 → 500」两种情况自造响应。
 - 未知 host 共用一个 `(other)` 兜底池（上限 8），避免每个伪造域名新建一池线程。
+- 本地接收窗口同样放大到流 1MB / 连接 16MB；浏览器→代理方向是「立即 ack + 内存攒 body」，
+  与上游侧「收到不 ack、消费后归还」相反，内存安全靠 `MAX_H2_BODY=16MB` 兜底。
+- 流式回写会透传上游 `Content-Length` 让浏览器显示进度；非流式且 body 为空时直接发
+  END_STREAM 的 HEADERS 帧。
+- 请求体超过 `MAX_H2_BODY` 时丢弃流并 reset，但仍 ack 已收字节释放窗口。
+- 流式发送失败/超时/客户端断开时在 `finally` 里 reset 流（不能只发 END，否则浏览器会把
+  截断内容当完整响应）；`_send_body` 的 120s 发送超时目前只 return，不补 END_STREAM 也不
+  reset（流的最终状态依赖连接关闭，见 §4.1）。
+- 本地 h2 空闲读超时（`read_timeout=60s`）只 `continue` 等，不拆连接。
+- `serve()` 内部再 `instance.acquire()` 兜底，`main.py start` 不经过 toggle 也能挡住第二个实例。
 
 **_DaemonPool（为什么不用 ThreadPoolExecutor）**
 
 - 后者工作线程是 **non-daemon**，解释器退出会 join，而任务要等上游（最长 60s）→ 表现为“关不掉”。
 - 弹性：`workers` 是**上限**而非常驻数；空闲 60s 回收，只留 1 个接单；
   扩容条件是「队列积压 > 空闲线程数」，而不是「空闲线程为 0」。
-- 池按域名族区分：linux.do / idcflare 上限 64，GitHub 系 16（链路慢），未知 host 8。
+- 池按域名族区分：默认上限 64；仅 `github.com`、`githubusercontent.com`、
+  `githubassets.com` 三个后缀为 16（链路慢）；未知 host 共用 `(other)` 池，上限 8。
   64 的由来：首屏瞬时 300+ 请求、其中约 30 个阻塞在等建会话锁，固定 32 会把单请求拖到 4.3s。
 
 **启动预热**
 
-- `_WARM_HOSTS` 8 个：`linux.do`、`github.com`、`idcflare.com` + `github.githubassets.com`、
-  `avatars/camo/api/collector.githubusercontent.com`；并发上限 3（每域名内部还会并发探测 5 个候选）。
+- `_WARM_HOSTS` 8 个：`linux.do`、`github.com`、`idcflare.com`、`github.githubassets.com`、
+  `avatars.githubusercontent.com`、`camo.githubusercontent.com`、`api.github.com`、
+  `collector.github.com`；预热并发上限 3，每个域名内部第一轮并发探测 15 个候选
+  （`probe_top_n`，探测并发上限 32）。
 - 只预热“每次开页面必定被请求”的域名，其余按需学习（全量 49 个要几分钟）。
 - `linux.do` 预热**同步等握手完成**（`warm(wait=True)`）才放行打开浏览器，
   否则首屏会和预热抢同一批 DoH/TLS 资源；`wait_home_warmed(timeout=5)` 到期也照常打开。
@@ -366,7 +461,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - `accept` 设 0.5s 超时：Windows 没有 EINTR，阻塞中的 `accept()` 不会被 Ctrl+C 打断。
 - 用 `SetConsoleCtrlHandler` 捕获 Ctrl+C / 关窗 / 注销 / 关机；`on_close` 必须**在 handler 内同步执行完
   再关 socket**，因为 `CTRL_CLOSE_EVENT` 之后 Windows 会立即杀进程，主线程来不及跑 `finally`。
-- `register_ctrl_handler` 用列表持有 ctypes 回调引用，否则被 GC 后是野指针。
+- `register_ctrl_handler` 用列表持有 ctypes 回调引用，否则被 GC 后是野指针；注册失败只记
+  debug，并回退到 `KeyboardInterrupt` 兜底退出。handler 返回 True 阻止系统默认强杀，
+  为清理争取时间。
 
 **日志与错误文案**
 
@@ -374,6 +471,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - 流式响应先显示 `0 B`，传完补一行 `↳ 实际传输 …`。
 - `_short_error` 只给用户「域名解析失败 / 连接超时 / 连接被中断 / 暂时无法连接 / 安全连接失败 / 网络错误」，
   **不出现类名与实现术语**；完整异常只进文件。
+- 其它细节：h2 伪头 `:authority` 优先、无则回退 `host` 头；h1 无冒号头行静默丢弃、版本缺省
+  HTTP/1.1；镜像索引越界时锁在最后一个镜像；`[perf]` 在排队 depth 为 10 的倍数或单任务
+  ≥5s 时打点。
 
 ### 2.6 src/ca.py — 本地 CA 与系统信任库
 
@@ -394,6 +494,7 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 
 **实现要点**
 
+- `listen_ip` 不是合法 IP 时跳过 IP SAN 并记 debug；用 IP 直接访问会证书不匹配。
 - 私钥用 EC P-256、PKCS8、**不加密**：程序需无人值守读取，加密等于把密码再存一份明文；
   真正防护是「只放本机用户目录 + 不外传」。
 - 根 CA 扩展：`BasicConstraints(ca=True, path_length=0)` 只能签叶子；
@@ -403,13 +504,15 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - `cryptography` 延迟到函数内导入：其二进制约 9.44MB、首次导入约 0.2s，
   而启动主流程与 `--status` 都不签发证书。
 - 用 SHA-1 指纹只作为**证书库索引键**（Windows thumbprint 就是 SHA-1），
-  签名本身是 SHA-256。
+  签名本身是 SHA-256。`is_ca_trusted` / `ca_fingerprint` 内部都会 `ensure_ca`：
+  只读查询也可能生成根 CA 与私钥，`--status` 首次运行会落盘证书。
 - `certutil` 调用带 `CREATE_NO_WINDOW`（0x08000000），避免父进程无控制台时弹黑窗；超时 30s。
 
 **常见坑**
 
 - `certutil -store Root <不存在指纹>` 实测仍返回 0，甚至列出别的证书 → 判定必须匹配输出内容。
-- CA 重建后若不删 `.server-domains`，会复用旧叶子证书 → 新 CA 配旧证书，浏览器报「证书无效」。
+- CA 重建后若不删 `.server-domains`，会复用旧叶子证书 → 新 CA 配旧证书，浏览器报「证书无效」；
+  删除指纹失败时代码只记 debug 并继续。
 - 证书必须持久化：每次启动重新生成会导致系统信任库里的旧 CA 对不上。
 
 ### 2.7 src/hosts.py — hosts 接管与还原
@@ -434,6 +537,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 **已知局限**（代码注释里已记录）：`current_block` 校验 `i < j`，但 `strip_block` 不校验；
 若用户手工把 BEGIN 改到 END 之后，`lines[:i] + lines[j+1:]` 区间重叠，结果是
 「块内内容重复一遍 + 两行标记都残留」（不丢内容但结构已坏）。如需加固，在 `strip_block` 里加 `i < j` 保护。
+`has_block()` 只查 BEGIN/END 是否存在，不校验顺序；`current_block()` 要求 `BEGIN < END`。
+乱序时 `has_block=True` 但 `current_block=[]`，toggle 会判 dirty 并走 stop/revert，
+进而触发 `strip_block` 的乱序路径。
 
 ### 2.8 src/instance.py — 单实例与控制通道
 
@@ -451,6 +557,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 
 **实现要点**
 
+- 互斥体名用 `Local\` 前缀 = 每登录会话一个实例；但 hosts 是系统级共享文件，多用户机器上
+  A 用户退出会删掉 B 用户正在使用的接管块。
+- 互斥体创建失败或非 Windows 时 `acquire()` 降级返回 True，单实例保护会静默失效（双实例可并存）。
 - 令牌由「用户名 + 固定盐」经 SHA-256 派生前 32 位（`_derive_token`），**不落盘**：
   发指令与验指令两端用同一算法即可对上。取舍：本机同用户程序也能算出，但「停止加速器」
   不是提权操作，危害有限，换来少一个磁盘文件。
@@ -460,11 +569,13 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
   然后最多等 5s（50×0.1s）确认旧实例退出，最后再 `acquire()` 确认接管。
 - `_focus_console`：先 `ShowWindow(SW_RESTORE)`（对最小化窗口几乎必定成功），
   再尝试 `SetForegroundWindow`（可能被前台锁定拒绝）；被拒仍返回 True，因为窗口已回屏幕。
+- 控制端口监听设 `SO_REUSEADDR`，避免上一实例刚退出的 TIME_WAIT 导致快速重启 bind 失败。
 - 控制线程 `daemon=True`，不阻止进程退出。
 
 **已知不一致（待处理，见 §4）**：模块开头 docstring 写「固定端口被占则退到随机端口并把实际端口写入
 `control.port` 文件」，`control_port()` 的注释却写「不再回退」，而 `serve_control()` 里仍保留了
-回退到 `bind(('127.0.0.1', 0))` 的分支、且**不落盘**——这种实例无法被再次双击停止。三处描述需统一。
+回退到 `bind(('127.0.0.1', 0))` 的分支、且**不落盘**——这种实例无法被 `--stop` 停止，
+双击时也只会尝试置顶一个连不上的端口。三处描述需统一。
 
 ### 2.9 src/elevate.py — 管理员检测与自我提权
 
@@ -481,6 +592,8 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
   直接用 `__file__` 父目录会指向不存在的 `src/main.py`，提权会静默失败。
 - `ShellExecuteW` 只接受一条命令行字符串，所以自己拼参数并给含空格的项加引号；
   返回值 `<= 32` 视为失败（5=拒绝访问，1223=用户取消）。
+- 源码模式优先 `pythonw.exe`；找不到时退回 `python.exe`，提权会多弹一个控制台窗口
+  （罕见环境的旧缺陷复发）。
 
 ### 2.10 src/notice.py — 弹窗与控制台
 
@@ -506,6 +619,10 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
   标题居中按显示宽度算（中文占 2 列），ANSI 只在 `_enable_vt_mode()` 成功时使用。
 - `info` 用 `MessageBoxTimeoutW` 3 秒自动消失；`error` / `warn` 不设超时，必须用户确认。
   弹窗内容进日志时用 `_one_line` 压成一行，避免打乱控制台结构。
+- `MessageBoxTimeoutW` 缺失或调用失败时回退普通 `MessageBoxW`（无超时）：`info` 的 3 秒
+  自动消失会退化为需用户手动点掉。
+- `ensure_console` 成功后设置 UTF-8 代码页，并把 `sys.stdout` / `sys.stderr` 接到 `CONOUT$`；
+  此后进程内 `print` 都进新窗口。
 
 ### 2.11 src/toggle.py — 双击开关编排
 
@@ -530,6 +647,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
   先用 `wait_home_warmed(5s)` 等默认首页预热。
 - `proxy.serve(on_close=_cleanup)`：点窗口 X 时靠它同步还原 hosts。
 - 端口占用（WinError 10013 / errno 13/98）给出「Steam++ / Watt Toolkit」的具名提示。
+- 控制通道 stop 用 `os._exit(0)` 硬退出：先 `_cleanup()` 再退出，保证清理恰好执行一次。
+- `serve_control` 失败时直接报错返回，**不会还原第 5 步已写入的 hosts**（见 §4.1）。
+- 打开浏览器三级降级：`os.startfile` → `webbrowser.open` → 控制台警告手动访问。
 
 **`stop()`**：`send_stop` → 轮询 50×0.1s（最多 5s）等对端退出 → hosts 仍有块则兜底还原
 （需要管理员时自我提权）→ 若实例仍在跑则 `warn`「设置已恢复，但后台程序仍在运行」。
@@ -566,6 +686,12 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 3. `notice.has_console()` 为真 → `disable_popups()`：有控制台就绝不弹窗抢焦点
 4. 有子命令走 `a.func(a)`；否则 `toggle`（`--uninstall` / `--stop` / `--status` / 默认开关）
 
+- 全局 `-v/--verbose` 把控制台日志降到 DEBUG，所有子命令与双击模式可用。
+- `fetch` 容忍省略协议（自动补 `https://`）；非 https 打印提示并返回 2。
+- `resolve` 不传域名时 `a.domains` 为空，命令无任何输出；help 文案「默认全部接管域名」
+  与实现不符（`ech` 才有默认全部的行为）。
+- `--status`（toggle）只给 5 行摘要/弹窗；`status` 子命令输出完整配置与环境。
+
 **中文界面**
 
 - `add_help=False` + 手动 `-h`；直接改 `ap._positionals.title` / `_optionals.title` 把 argparse 的
@@ -580,6 +706,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 - 必须建立控制通道后才 `proxy.serve`；`_on_stop` 显式 `cleanup_files()` + `os._exit(0)`，
   因为 `os._exit` 会跳过所有 `finally`。
 - 端口占用时提示 Steam++ / Watt Toolkit，并可 `start --port 8443` 先验证链路。
+- `cmd_start` 先 `instance.takeover(cfg)`：已有实例会被 stop；旧实例退出时 `on_stop`
+  会还原 hosts，而 `cmd_start` 本身不写 hosts。因此对已开启实例执行 `start` 的净效果是
+  「关闭加速 + 新实例占用 443」，与「只起代理、不碰 hosts」的直觉不同。
 
 **main()**：`_ensure_stdio()`（打包后 stdout/stderr 为 None 时兜底到 devnull）、
 `KeyboardInterrupt` → 130、`finally: config.drain_console()`（不 drain 会丢掉最后几行）。
@@ -600,11 +729,12 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 | ECH 缓存只在内存 | 不落盘 | 同上；代价是每次启动重查（每域名 0.2~0.7s，常驻只付一次） |
 | 否定缓存 | GitHub 域缓存「无 ECH」10 分钟 | 否则每个请求花 ~600ms 重查 DoH，一页几十个资源就是把 DoH 打到限流 |
 | 控制令牌不落盘 | 用户名 + 固定盐派生 | 少一个文件；同用户程序理论上能算出并停止加速器（危害有限，不是提权） |
-| 固定控制端口 47823 | 回退随机端口但不落盘 | 代价：回退后的实例不能被“再次双击”停止；好处是固定端口被别人占用时仍能用上加速 |
+| 固定控制端口 47823 | 回退随机端口但不落盘 | 代价：回退后的实例不能被 `--stop` 停止、双击也无法置顶；好处是固定端口被别人占用时仍能用上加速 |
 | 双击时不信任任何状态文件 | 只看控制端口 + hosts | 强杀后状态文件不可信；观察真实环境能做到“再双击一次就恢复干净” |
 | h2 无响应时 reset 而不造 502 | 交给浏览器自己的错误页 | 页面上不留代理痕迹；且自造页面会把“上游不可达”伪装成“代理正常返回” |
 | 上游证书校验开启 | `verify_upstream=True` | 与参考项目相反；代价是 ECH 未生效时会直接失败（但这正是需要的报警） |
 | 探测 15 + 32 候选 | 而不是只测前 5 | GFW 会劫持一批 IP（TCP 能过、ClientHello 被丢），它们延迟反而更低，会把名额占满 |
+| TCP / TLS 超时拆分 | 1.5s / 3.0s | 失败候选多数卡在 TCP 建连（实测中位 215ms、P99 1.3s）；TLS 有 3.3% 的成功握手需 >1.5s（最大 6.6s），合并成一个值会误杀慢但可用的 IP |
 | 超时不重试 | 只重试连接类错误 | Discourse 长轮询故意挂 60s，重试 3 次就是 180s |
 | 日志「不丢比文件小重要」 | 轮转失败继续写 | 文件会超 2MB；否则 Windows 上任何一个外部句柄都会让日志静默停掉 |
 
@@ -616,38 +746,50 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 
 ### 4.1 文档与实现不一致
 
-1. **README 的双击行为已过时**：README 写「再次双击 → 通知它停止并还原」，
-   而 `toggle.toggle()` 现在是**把已在运行的窗口提到前台，不关闭**（关闭请用 `--stop` 或直接关窗口）。
-   同时 README 说 raw「SNI 又被封」，而 `config.raw_direct_first` 的注释记录实测「明文 SNI 能握手、能拿 200，
-   真正问题是吞吐（~90KB/s vs 镜像 ~443KB/s）」，且默认策略是**镜像优先、直连兜底**。
-2. **instance 三处描述冲突**：模块 docstring 说「固定端口被占就回退随机端口并写入 `control.port`」，
+1. **instance 三处描述冲突**：模块 docstring 说「固定端口被占就回退随机端口并写入 `control.port`」，
    `control_port()` 注释说「不再回退」，`serve_control()` 实际仍回退到随机端口且**不落盘**。
-   后果：回退后的实例既不能被再次双击停止，也不能被 `--stop` 停止（`send_stop` 只会连 47823）。
-   三处描述与行为需向一个方向对齐。
-3. **`is_running()` 不验证对端身份**：只判断能否 TCP 连上 47823。若该端口被其它程序占用，
+   后果：回退后的实例既不能被 `--stop` 停止（`send_stop` 只会连 47823），
+   双击时也只能去置顶一个连不上的端口。三处描述与行为需向一个方向对齐。
+2. **`is_running()` 不验证对端身份**：只判断能否 TCP 连上 47823。若该端口被其它程序占用，
    会被误判为「加速器正在运行」，双击时于是不启动而只尝试置顶（目标无效则静默退出）。
-4. **已删除的文件仍被提及**：`cli.cmd_start` 与 `proxy.serve` / `toggle._cleanup` 的注释仍说「删除 control.token /
+3. **已删除的文件仍被提及**：`cli.cmd_start` 与 `proxy.serve` / `toggle._cleanup` 的注释仍说「删除 control.token /
    control.port」；`instance.cleanup_files()` 已是空实现。
+4. **`proxy.py` 预热注释过期**：仍写「每域名并发探测 5 个候选、7 × 5 = 35 条 TLS」，
+   实际 `probe_top_n=15`、预热并发 3（最多 3 × 15 = 45 条）；注释待更新。
+5. **`config.py` 的 raw 相关注释互相矛盾**：`proxy_domains` 上方仍写「raw 既无 ECH、
+   SNI 又被封，直连必失败」，而 `raw_direct_first` 的注释记录实测「明文 SNI 能握手、
+   能拿 200，真正问题是吞吐（~90KB/s vs 镜像 ~443KB/s）」；以 `raw_direct_first` 为准，
+   前者待更新。
+6. **DoH 查询失败被当成「无 ECH」**：`doh.https_record` 把网络异常吞成 `None`，
+   `EchProvider._fetch` 据此写 600s 否定缓存，且第③级「查备用域名」不会触发；
+   只有报文解析 `ValueError` 才回退。行为已写入 §2.1，但是否应改代码待定。
+7. **`serve_control` 失败不还原 hosts**：`toggle.start` 第 5 步 `hosts.apply` 成功后，
+   第 6 步控制端口失败直接报错返回，没有走 `_cleanup()`；此时域名指向本机但 443 无监听。
+8. **`_send_body` 超时后流悬挂**：120s 发送超时只 `return`，不补 END_STREAM 也不 reset，
+   流的最终状态依赖连接关闭；流式路径 `_send_stream` 有 `finally` 保证 reset，两条路径不对称。
+9. **`has_block` 与 `current_block` 判据不一致**：前者只查标记存在，后者要求 BEGIN 在 END 前；
+   乱序时 toggle 会判 dirty 并触发 `strip_block` 的已知乱序路径。
+10. **`resolve` 不传域名零输出**：help 写「默认全部接管域名」，实现直接遍历空列表返回 0。
 
 ### 4.2 工程与交付
 
-5. **零自动化测试 / 无 CI**：`doh` 报文解析、`ech` 配置解析、`config.matches`、`hosts` 标记块、
+11. **零自动化测试 / 无 CI**：`doh` 报文解析、`ech` 配置解析、`config.matches`、`hosts` 标记块、
    `proxy._rewrite_mirror` 全是纯逻辑，目前只能手工回归。
-6. **ruff 未入 dev 依赖**：`pyproject.toml` 已配 `select` / `line-length`，但只能用 `uvx` 跑，容易被跳过。
-7. **dist 产物落后源码**：`dist/LinuxDo加速器.exe` 构建于 07:52，而 `src/transport.py` 改到 08:02。
-8. **`plan.md` 未纳入 git 跟踪**（`git status` 显示 `?? plan.md`）。
-9. **提交信息无信息量**：`git log` 全是「更新」，回溯意图只能读 diff 与注释。
+12. **ruff 未入 dev 依赖**：`pyproject.toml` 已配 `select` / `line-length`，但只能用 `uvx` 跑，容易被跳过。
+13. **dist 产物落后源码**：`dist/LinuxDo加速器.exe` 构建于 07:52，而 `src/transport.py` 改到 08:02。
+14. **`plan.md` 未纳入 git 跟踪**（`git status` 显示 `?? plan.md`）。
+15. **提交信息无信息量**：`git log` 全是「更新」，回溯意图只能读 diff 与注释。
 
 ### 4.3 已知功能局限（代码注释已声明）
 
-10. `raw` 镜像重写在**分支名含 `/`** 时无法正确解析（raw URL 本身有歧义，如 `feature/xxx`）。
-11. `hosts.strip_block` 不校验 `BEGIN` 在 `END` 之前：手工改乱顺序时会把块内内容重复一遍（不丢内容但结构坏）。
-12. `_request_oneshot`（非 443 端口）**不支持流式**，`stream=True` 拿到的迭代器会立即失效。
-13. 默认策略下 `raw` 走镜像，私有 token 链接强制直连（刻意牺牲镜像速度换凭据安全）。
+16. `raw` 镜像重写在**分支名含 `/`** 时无法正确解析（raw URL 本身有歧义，如 `feature/xxx`）。
+17. `hosts.strip_block` 不校验 `BEGIN` 在 `END` 之前：手工改乱顺序时会把块内内容重复一遍（不丢内容但结构坏）。
+18. `_request_oneshot`（非 443 端口）**不支持流式**，`stream=True` 拿到的迭代器会立即失效。
+19. 默认策略下 `raw` 走镜像，私有 token 链接强制直连（刻意牺牲镜像速度换凭据安全）。
 
 ### 4.4 环境依赖（程序侧未主动检测）
 
-14. 443 被 Steam++ / Watt Toolkit 占用、浏览器开启「安全 DNS」绕过 hosts、Firefox 需手动导入 CA——
+20. 443 被 Steam++ / Watt Toolkit 占用、浏览器开启「安全 DNS」绕过 hosts、Firefox 需手动导入 CA——
     目前只在 README 与启动日志提示。
 
 ---
@@ -656,7 +798,9 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 
 ### P0 先把文档与事实对齐，再动代码
 
-- [ ] 修正 §4.1 的 3 处不一致（README 双击行为 + raw 描述、instance 端口策略三处统一、清理已删除文件的注释）。
+- [ ] 逐条修正 §4.1 列出的不一致：instance 端口策略三处统一、`is_running` 身份校验、
+  已删除文件注释、`proxy.py` 预热注释、`config.py` raw 注释、DoH 否定缓存、
+  `serve_control` 残留 hosts、`_send_body` 超时、`has_block` 判据、`resolve` 默认域名。
 - [ ] `git ls-files` 确认 `AGENTS.md` / `plan.md` 纳入跟踪。
 - [ ] `ruff` 加入 `[dependency-groups].dev`，使 `uv run ruff check .` 可离线执行。
 - **验收**：`grep -rn 'control.token\|control.port' src/ README.md` 命中只剩说明性文字；
@@ -698,5 +842,8 @@ chunked 与 Content-Length 双解析；`need=-1` 区分「没有 CL」与「CL: 
 
 | 日期 | 事项 | 证据 |
 | --- | --- | --- |
-| 2026-12-03 | 建立功能全景（读取 `src/` 全部 13 个模块、8963 行后回填） | 本文件（695 行） |
-| 2026-12-03 | 新增「文档先行」硬性流程（§0） | 本文件 §0、`AGENTS.md` §4 |
+| 2026-12-03 | 建立功能全景（读取 `src/` 全部 12 个模块、8963 行后回填） | 本文件 |
+| 2026-12-03 | 新增工作流程硬性规则（§0：方案确认、文档先行、改后复查、关键日志、清现场） | 本文件 §0、`AGENTS.md` §0 |
+| 2026-12-03 | 依据源码核对：修正 §1.4 依赖图、§2.2 `https_record` 异常语义、§2.5 线程池范围与预热候选数、§2.1 meta 等待时长；补 §3 超时拆分、§4.1 新发现的文档不一致 | 本文件 §1.4 / §2.1 / §2.2 / §2.5 / §3 / §4.1 / §6 |
+| 2026-12-03 | 优化三份文档：README 重写为开发者入口（简介 / 卖点 / 环境搭建 / 使用 / 限制），AGENTS.md 修正依赖表并补充文档分工，本文件增加阅读指引并清理已修复的不一致记录 | `README.md`、`AGENTS.md`、本文件 |
+| 2026-12-03 | 按 62 条代码/文档审计结果补写：资源上限、系统 DNS 兜底、业务失败记账、冷却快速失败、h2 发送窗口、本地 h2 流控、304 豁免、`start` 接管副作用、日志前缀表等；§4.1 增补 5 条待修不一致 | 本文件 §1.3 / §2.1–§2.12 / §4.1 / §5 |

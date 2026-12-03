@@ -1,7 +1,17 @@
 # AGENTS.md — 给接手本项目的 AI / 协作者的约定
 
-本文件只写「读代码前必须先知道的事」和「改动时必须遵守的约束」。
-功能原理、用户用法见 `README.md`；迭代计划见 `plan.md`。
+本文件只写「读代码前必须先知道的事」和「改动时必须遵守的约束」。三份文档分工：
+
+- `README.md`：面向人类开发者——项目简介、环境搭建、功能卖点与用法；
+- `plan.md`：功能与实现的唯一权威描述、已知缺口、迭代计划与工作流程；
+- 本文件：AI / 协作者必须遵守的约定与硬性约束。
+
+## 0. 工作流程（每次任务必走）
+
+顺序固定：**列方案（通俗中文，含影响范围与验收）→ 用户确认 → 更新 `plan.md` →
+按 `plan.md` 写代码 → 复查（影响面 / 注释 / 日志 / 死代码）→ 清理临时文件**。
+用户确认之后才动 `src/`。完整规则见 `plan.md` §0；日志格式见 `plan.md` §2.1
+「日志（一条日志，两种读者）」。
 
 ## 1. 项目定位
 
@@ -21,23 +31,25 @@ pyrightconfig.json      extraPaths = src
 src/                    平铺模块，不是包（无相对导入、无 __init__.py）
 ```
 
-| 模块 | 职责 | 依赖方向 |
+| 模块 | 职责 | 实际依赖（import） |
 | --- | --- | --- |
-| `src/cli.py` | 参数解析与子命令分发（`fetch / resolve / ech / ca / hosts / start / status`） | → toggle、config |
-| `src/toggle.py` | 双击开关的编排：开启 = 装证书 + 改 hosts + 起代理；关闭 = 还原 | → ca、hosts、instance、notice、proxy、elevate |
-| `src/proxy.py` | 本地 TLS 终结代理：收浏览器请求，决定走上游直连 / ECH / 镜像重写 | → transport |
-| `src/transport.py` | 上游传输层：DoH 解析候选 IP、测速与两轮探测、TLS（utls）、HTTP/1.1 与 HTTP/2、连接池 | → doh、ech、config |
-| `src/config.py` | 文件路径、日志配置、全部可调参数 `Config`、ECH 配置多级缓存 `EchProvider` | 被所有模块引用 |
-| `src/doh.py` | RFC 8484 DoH 报文构造与解析、HTTPS RR（含 ECH 参数）、A/AAAA、连接池 | → config |
+| `src/cli.py` | 参数解析与子命令分发（`fetch / resolve / ech / ca / hosts / start / status`） | → ca、config、doh、ech、hosts、notice、transport、toggle（函数内延迟导入） |
+| `src/toggle.py` | 双击开关的编排：开启 = 装证书 + 改 hosts + 起代理；关闭 = 还原 | → ca、config、elevate、hosts、instance、notice、proxy |
+| `src/proxy.py` | 本地 TLS 终结代理：收浏览器请求，决定走上游直连 / ECH / 镜像重写 | → ca、config、instance、transport |
+| `src/transport.py` | 上游传输层：DoH 解析候选 IP、测速与两轮探测、TLS（utls）、HTTP/1.1 与 HTTP/2、连接池 | → doh、config |
+| `src/config.py` | 文件路径、日志配置、全部可调参数 `Config`、ECH 配置多级缓存 `EchProvider` | → doh、ech |
+| `src/doh.py` | RFC 8484 DoH 报文构造与解析、HTTPS RR（含 ECH 参数）、A/AAAA、连接池 | 无内部依赖 |
 | `src/ech.py` | 解析 Cloudflare 下发的 ECHConfig 列表（版本 `0xFE0D`） | 无 |
-| `src/ca.py` | 生成本地根 CA 与服务器证书、certutil 写入/移除系统信任库 | → config |
-| `src/hosts.py` | hosts 标记块写入 / 移除 / 查询（BEGIN/END 包裹，原子写） | → config |
+| `src/ca.py` | 生成本地根 CA 与服务器证书、certutil 写入/移除系统信任库 | 无 |
+| `src/hosts.py` | hosts 标记块写入 / 移除 / 查询（BEGIN/END 包裹，原子写） | → elevate |
 | `src/instance.py` | 命名互斥体做单实例、控制端口 + 令牌做优雅停止、聚焦已有控制台 | → config |
-| `src/notice.py` | 弹窗与按需创建控制台（`--windowed` 下没有 stdout 时的兜底） | → config |
+| `src/notice.py` | 弹窗与按需创建控制台（`--windowed` 下没有 stdout 时的兜底） | 无 |
 | `src/elevate.py` | 管理员检测与 UAC 自我提权 | 无 |
 
-依赖是单向的：`cli → toggle → proxy → transport → {doh, ech, config}`，
-`config` 位于最底层。**不要引入反向依赖或环形导入。**
+依赖方向以实际 import 为准（`grep -n '^\(from\|import\) ' src/*.py` 可复核）：
+`cli → toggle → proxy → transport → doh`，`config → {doh, ech}`（**config 不是最底层**），
+`hosts → elevate`，`instance → config`。`ech` 只被 `config` 使用，`transport` 不直接依赖它。
+**不要引入反向依赖或环形导入。**
 
 ## 3. 常用命令
 
@@ -58,8 +70,9 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 
 1. **不新增本地文件**：除 `%LOCALAPPDATA%\linuxdo-accelerator\` 下的证书与
    `%TEMP%\linuxdo-accelerator\logs\` 下的日志外，程序不得写任何文件。
-   配置全部内置在 `Config` 默认值里，没有 config.json / ech-cache.json（历史上
-   落过盘，已刻意改回纯内存）。
+   `hosts.py` 原子写所需的同目录瞬时临时文件 `hosts.linuxdo-tmp` 除外
+   （`os.replace` 后即消失）。配置全部内置在 `Config` 默认值里，没有
+   config.json / ech-cache.json（历史上落过盘，已刻意改回纯内存）。
 2. **不改变影响面**：只接管 `Config.proxy_domains` 中的域名，不许改成系统代理或
    全局劫持。hosts 是精确匹配，新增子域必须逐个列出。
 3. **不关闭上游校验**：`verify_upstream` 保持 `True`，不要为了「能连上」退回
@@ -89,6 +102,8 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 | 上游 TLS / ECH / h2 | `src/transport.py` → `open_tls`、`_H2Session`、`request` |
 | 证书路径与信任库 | `src/ca.py`；注意证书必须持久化，重新生成会让已安装的 CA 对不上 |
 | 命令行界面文案 | `src/cli.py`（`_CNArgumentParser` / `_CNHelpFormatter`，界面全中文） |
+| 文档与实现不一致 | `plan.md` §4.1（改动前先看，避免踩到已知缺口） |
+| 日志前缀含义 | `plan.md` §2.4「日志前缀」（`[learn]` / `[pick]` / `[perf]` 等） |
 
 ## 6. 验收方式
 
@@ -101,3 +116,4 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
    关闭窗口后 hosts 标记块已消失、443 端口已释放。
 5. `--uninstall` 后系统信任库无 `LinuxDo Accelerator Local CA`。
 6. 代码风格：`uvx ruff check .`（ruff 未列入 dev 依赖，用 uvx 临时运行）。
+7. 改完自查：影响范围、关键注释、关键日志、死代码——见 `plan.md` §0 第 5 条。
