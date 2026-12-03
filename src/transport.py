@@ -337,20 +337,40 @@ def _resolve_ips_fresh(
         # ★ 总预算 = meta 超时 + 0.3s 余量（默认 1.8s）：
         #   meta 内部已有自己的 deadline，外层只需给点调度余量。
         #   之前硬编码 2.5s，下调 meta 超时后整体还是慢。
-        pool = ThreadPoolExecutor(max_workers=3)
+        pool = ThreadPoolExecutor(max_workers=2)
         # ★ 三方全上，但段表按域名分组（见 _github_seed_ips）：
         #   GitHub 自有段对所有 GitHub 域名都适用；Copilot 的 Azure 段
         #   只发给真正由它服务的域名。原来「不分组、让预检筛掉」的做法
         #   在 _probe 把 3xx 判健康的前提下不成立——实测 Azure 节点对
         #   render.githubusercontent.com 回 301，照样会被选中。
+        #
+        # ★ 内置段表**不走线程池**，而是同步算完再进：
+        #   它是纯内存计算（实测单次 60 微秒），丢进线程池后在 CPU 饱和时
+        #   （32 个探测线程 + bg-rank 同时在跑）会被 GIL 竞争饿死。
+        #   实测日志里出现过「内置段表 取 github.com 候选超时（1.8s），跳过」
+        #   → 候选池从 31 缩水到 17，同时那个域名的内置候选全丢。
+        #   同步算只有微秒级开销，不拖慢任何东西。
+        counts: dict[str, object] = {}
+        before = len(ips)
+        # ★ 必须包 try：同步调用虽然省掉了 GIL 竞争，但也丢掉了「单源失败
+        #   不影响其他两方」的隔离。内置段表出错（如 ipaddress 抛意外异常）
+        #   不能让 DoH / meta 的结果一起报废。
+        try:
+            _add(_github_seed_ips(host))
+            counts['内置段表'] = len(ips) - before
+        except Exception as e:  # noqa: BLE001
+            counts['内置段表'] = type(e).__name__
+            log.debug(
+                '[sources] 内置段表 取 %s 候选失败: %s: %s',
+                host, type(e).__name__, e,
+            )
+
         sources = [
             ('DoH', pool.submit(doh.addresses, host, cfg.endpoints_for(host), multi=True)),
             ('meta', pool.submit(_github_meta_ips, cfg)),
-            ('内置段表', pool.submit(_github_seed_ips, host)),
         ]
         sources = tuple(sources)
         deadline = time.time() + cfg.github_meta_timeout + 0.3
-        counts: dict[str, object] = {}
         try:
             for name, fut in sources:
                 remaining = max(0.1, deadline - time.time())
@@ -2571,6 +2591,7 @@ class _H2Pool:
         # ② 完整流程：最多两轮。第一轮用当前候选，全失败后清 IP 缓存
         #    重新解析（会重新测速排序），再试一轮。
         last: Exception | None = None
+        round1_ips: list[str] = []
         for round_no in range(2):
             t_round = time.time()
             try:
@@ -2578,27 +2599,56 @@ class _H2Pool:
             except Exception as e:  # noqa: BLE001
                 last = e
                 ips = []
-            # ★ 第 2 轮改测「第 1 轮没试过的」候选，而不是重复前 probe_top_n 个：
-            #   内置段表是确定性采样，两轮解析结果完全相同。以前两轮都只取
-            #   前 probe_top_n 个（当时是 5），可用 IP 排到后面就永远找不到
-            #   ——github.com 的 143.55.70.2（当时唯一可用）就是这样被漏掉的。
-            #   现在第 1 轮快速路径不变，第 2 轮把剩余候选一次性覆盖完。
+            if round_no == 0 and ips:
+                round1_ips = list(ips)
+            elif round_no == 1 and round1_ips:
+                # ★ 关键：第 1 轮全失败时会清 _ip_cache 重解析，而 DoH 是轮询的
+                #   ——第 2 轮拿到的往往是一批**不同的** IP（日志实测：第 1 轮
+                #   的 20.6.7.17 在第 2 轮就没出现）。
+                #   只测新候选的话，第 1 轮那些「TLS 通但 HTTP 慢」的就被永远
+                #   放弃了。这里把两轮合并去重，保证两轮的候选都能覆盖到。
+                merged = list(dict.fromkeys(round1_ips + list(ips)))
+                total_merged = len(merged)
+                if total_merged > self.cfg.max_candidates:
+                    # ★ 必须截断：_race_candidates 的 hard_cap（= probe_timeout + 2.0）
+                    #   是**整轮共享**的，而并发上限只有 32。候选超过 32 就会分批，
+                    #   第二批只能在剩余预算里跑——很可能还没开始探测就被硬上限
+                    #   截断，提交了也白提交。
+                    #   两轮各取一半，保证第 1 轮那批半活 IP 和新候选都有代表。
+                    half = max(1, self.cfg.max_candidates // 2)
+                    merged = list(dict.fromkeys(round1_ips[:half] + list(ips)[:half]))
+                    log.debug(
+                        '[pick] %s 第2轮：合并 %d 个超过上限，两轮各取前 %d 个 -> %d 个',
+                        host, total_merged, half, len(merged),
+                    )
+                elif total_merged > len(ips):
+                    log.debug(
+                        '[pick] %s 第2轮：合并两轮候选 %d + %d -> %d 个（去重）',
+                        host, len(round1_ips), len(ips), total_merged,
+                    )
+                ips = merged
+            # ★ 第 2 轮：**全部候选重测**（含第 1 轮已经试过的），而不再是「只测剩余」。
+            #   为什么改：第 1 轮里有一批 IP 属于「TLS 握手能过、HTTP 响应慢」
+            #   （日志里的 probe:TimeoutError）——它们被 2.0s 判失败，
+            #   但用 4.0s 往往就能成功（实测 140.82.112.3 要 1.96~2.27s）。
+            #   以前第 2 轮只测剩余候选，结果这批「半活」的 IP 被永久放弃，
+            #   而剩下那批又常常全是 connect 失败（TCP 层就不通）。
+            #   实测日志：第1轮 6 个 probe 超时，第2轮 16 个全 connect 失败
+            #   → 两轮都白跑，用户看到 github.com 打不开。
+            #   代价：第 2 轮候选从「最多 15 个」变成「两轮合并后的」。
+            #   但为了防 hard_cap（整轮共享）把后面的候选截死，合并后若
+            #   超过 max_candidates（32）就两轮各取一半截断到上限以内，
+            #   保证一批发完、每个候选都能真正跑到。
+            #   只在第 1 轮全失败时才会走到，而且第 1 轮的候选排在前面
+            #   （合并顺序），优先重试那批半活的。
             probe_limit = self.cfg.probe_top_n
             if round_no == 1 and ips:
-                rest = ips[probe_limit:]
-                if rest:
-                    log.debug(
-                        '[pick] %s 第2轮改测剩余 %d 个（跳过第1轮已试的 %d 个）',
-                        host, len(rest), probe_limit,
-                    )
-                    ips = rest
-                    probe_limit = len(rest)
-                else:
-                    log.debug(
-                        '[pick] %s 第2轮：候选只有 %d 个，第1轮已全部试过，'
-                        '本轮重新解析后再试一遍',
-                        host, len(ips),
-                    )
+                log.debug(
+                    '[pick] %s 第2轮：全部 %d 个重测（4.0s 超时，'
+                    '捞回第1轮「TLS 通但 HTTP 慢」的）',
+                    host, len(ips),
+                )
+                probe_limit = len(ips)
             if not ips:
                 last = last or RuntimeError(f'{host} 无法解析出任何候选 IP')
                 log.debug('[pick] %s 第%d轮：候选为空', host, round_no + 1)
