@@ -482,7 +482,11 @@ def _prefetch(
         return ech_bytes, src
     ips_ok = True
     try:
-        f_ips.result(timeout=8.0)
+        # ★ 只等 2s（原来 8s）：IP 解析只是「顺手填缓存」，请求本身走
+        #   `_good_ip` + 池内会话，不依赖它。实测 DoH 抖动时 A 记录会卡满
+        #   两次超时（8s），把本来能立即完成的请求拖到 8.9s。超时后解析
+        #   线程会继续跑完并写缓存，不影响下一次。
+        f_ips.result(timeout=2.0)
     except Exception:  # noqa: BLE001  解析失败交给 transport.request 处理
         ips_ok = False
     total = (time.time() - t0) * 1000
@@ -491,7 +495,7 @@ def _prefetch(
     if total > 50:
         log.debug(
             '[prefetch] %s ECH+解析 并行共 %.0fms（ECH %.0fms，IP 解析 %s）',
-            host, total, t_ech, 'ok' if ips_ok else 'FAILED',
+            host, total, t_ech, 'ok' if ips_ok else '2s 内未回，后台继续',
         )
     return ech_bytes, src
 
