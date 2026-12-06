@@ -718,6 +718,16 @@ class Config:
     # ECH 配置缓存多久（秒）。CF 不常换密钥，1 小时足够，
     # 又不至于太久导致密钥轮换后还用旧的。
     ech_cache_ttl: int = 3600
+    # ★ 否定缓存（确认「该域名没有 ECH」）多久过期（秒）。
+    #   60s 是 2026-12-06 从 600s 改的：实测私有 DoH 端点会间歇性超时，
+    #   而旧实现把超时也当成「无 ECH」写进 10 分钟缓存，锁屏后撞上一次
+    #   就会让 linux.do 连续十分钟明文 SNI 被 RST。60s 让它能在
+    #   端点恢复后一分钟内自愈，同时仍能挡住 GitHub 的重复查询。
+    ech_negative_ttl: float = 60.0
+    # 无访问超过该时长就认为「刚从锁屏/休眠回来」，重建上游会话与 ECH 缓存（秒）。
+    # 30 分钟：锁屏一下午是常见场景；而浏览中途停几分钟不该触发
+    # （否则每次回来都要重新握手，反而变慢）。
+    idle_reset_seconds: float = 1800.0
     # 建立 TCP + TLS 握手的超时（秒）
     # ★ 从 10 降到 3：实测候选 IP 里将近一半根本不通，而连接超时
     #   是串行等特——一个坏 IP 等 10 秒，用户就是“页面卡住”。
@@ -969,12 +979,14 @@ class EchProvider:
           去问一次 DoH 才能确认“还是没有”，一个页面几十个资源就是几十秒，
           而且会把私有 DoH 打到限流。
 
-        否定结果的 TTL 取得短一些（最多 10 分钟）：
-        站点以后可能启用 ECH，或者之前只是 DoH 临时返回了空。
+        ★ TTL 取 `ech_negative_ttl`（60s）而不是 10 分钟：
+          这个缓存**只在「查询成功但确实没有 ECH」时**写入。
+          DoH 超时/出错不会走到这里（见 `_fetch` 的异常分支）。
+          取短是为了让端点短暂故障后能在一分钟内自愈。
         '''
         self._cache[host] = {
             'negative': True,
-            'expires': time.time() + min(self.cfg.ech_cache_ttl, 600),
+            'expires': time.time() + self.cfg.ech_negative_ttl,
             # float → int 截断存成整数秒；不会抛 ValueError（只有 int('abc') 才会）
             'fetched_at': int(time.time()),
         }
@@ -1032,6 +1044,10 @@ class EchProvider:
         #   抛异常 → 执行 except
         # 没有这两种中的任何一种情况是"不可能"的，所以 detail 一定被赋值。
         queried_ok = False
+        # ★ 端点级失败（超时 / HTTP 错误）不跑第③级：备用域名问的是**同一个端点**，
+        #   必然一起失败，白等一倍超时（4s×2）。只有报文解析类失败（ValueError）
+        #   才值得再试，因为那可能是域名本身的记录异常、备用域名仍有机会。
+        endpoint_failed = False
         try:
             log.debug('[ech] 查询 %s 的 HTTPS RR', host)
             rec = doh.https_record(host, self.cfg.endpoints_for(host))
@@ -1045,6 +1061,7 @@ class EchProvider:
             self._store_negative(host)
             detail = '目标域名没有 HTTPS 记录' if rec is None else '目标域名声明不使用 ECH'
         except (RuntimeError, OSError, ValueError) as e:
+            endpoint_failed = not isinstance(e, ValueError)
             # 只取最后一行的原因，并把换行压成空格 ——
             # 否则一条异常会在日志里散成好几行，破坏“一行一条”的结构。
             detail = str(e).splitlines()[-1] if str(e) else type(e).__name__
@@ -1052,7 +1069,7 @@ class EchProvider:
 
         # ── 第 ③ 级：问备用域名（共用 CF 公钥）────────────────
         fb = self.cfg.ech_fallback_domain
-        if not queried_ok and fb and fb != host:
+        if not queried_ok and fb and fb != host and not endpoint_failed:
             log.debug('[ech] 尝试共享密钥回退: %s', fb)
             try:
                 # fb 是回退域名（jsdelivr.com），但端点要按**原 host** 选：
@@ -1078,6 +1095,15 @@ class EchProvider:
                 return raw, f'{host}(过期缓存兜底)'
 
         return None, detail
+
+    def clear(self) -> None:
+        '''清空内存缓存。
+
+        锁屏/休眠唤醒后由 proxy 调用：旧配置可能刚好过期，而唤醒后的网络
+        又不稳；与其让第一个请求去撞「过期 + 超时」，不如先清掉、
+        让下一次 `get()` 重新走完整的回退链。
+        '''
+        self._cache.clear()
 
     def describe(self, host: str) -> str:
         '''把某域名的 ECH 配置拼成一行可读文本（供 `ech` 命令展示）。'''

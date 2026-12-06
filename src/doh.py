@@ -54,8 +54,11 @@ log = logging.getLogger(__name__)
 # DoH 规定请求/响应都用这个 MIME 类型，表示「内容是二进制 DNS 报文」。
 DNS_MESSAGE = 'application/dns-message'
 
-# 单次查询的超时（秒）。太短会在网络差时误判失败，太长会让用户干等。
-TIMEOUT = 6.0
+# 单次查询的超时（秒）。
+# ★ 4s 的依据：唯一可用权威端点正常时 1s 内返回；配合 query() 里
+#   「超时后换新连接重试一次」，最坏 8s，而不是旧实现的「一次超时就放弃」。
+# 再长会让用户干等，再短会在网络抖动时误判。
+TIMEOUT = 4.0
 
 # ── DNS 记录类型编号 ────────────────────────────────────────────────
 # 这些数字是 DNS 协议里写死的，来自 IANA 的分配表。
@@ -418,27 +421,29 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
     '''向**一个** DoH 服务器发一次查询，返回原始响应字节。
 
     这一层只负责"发出去、收回来"，不判断内容对不对。
-    失败时直接抛异常，由上面的 query_first 决定要不要换下一个服务器。
+    失败时抛异常，由 `https_record` / `addresses` 决定是否换下一个端点。
 
     ★ 连接按 endpoint 复用（之前用 urllib，每次查询都重新 TLS 握手，
-      实测占掉查询耗时的一大半）。空闲连接可能已被服务端关掉，
-      所以失败时丢弃连接并重试一次（新连接）。
+      实测占掉查询耗时的一大半）。空闲连接可能已被服务端关掉；
+      超时也换新连接重试一次（共 2 次），因为实测端点会「单次卡住、第二次就通」。
     '''
     body = build_query(name, qtype)
     last: Exception | None = None
-    for _ in range(2):
+    for attempt in range(2):
         conn = _get_conn(endpoint)
         try:
             data = _post_once(conn, endpoint, body)
-        except TimeoutError:
-            # ★ 超时说明端点本身不可用（限流/掉线），重试只会再等一个
-            #   TIMEOUT，把用户等待翻倍。直接失败，交给上层回退。
+        except TimeoutError as e:
+            # ★ 超时也重试一次（换新连接）：实测该端点会出现「单次卡住无响应、
+            #   第二次就通」的情况。总预算 2×TIMEOUT=8s，比「一次超时即放弃、
+            #   随后整条链路当成无 ECH、明文 SNI 被 RST」便宜得多。
+            last = e
             _drop_conn(endpoint, conn)
             log.debug(
-                '[doh] %s 查询 %s(%s) 超时，不再重试该端点',
-                endpoint, name, _QTYPE_NAME.get(qtype, qtype),
+                '[doh] %s 查询 %s(%s) 超时（第 %d/2 次），换连接重试',
+                endpoint, name, _QTYPE_NAME.get(qtype, qtype), attempt + 1,
             )
-            raise
+            continue
         except (http.client.HTTPException, OSError) as e:
             # 连接类错误（空闲连接被服务端关掉等）：丢弃后重试一次
             last = e
@@ -446,7 +451,7 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
             # ★ 这条日志很重要：重试后若成功，上层完全看不到
             #   “首次连接其实失败过”，排查「时快时慢」时就是靠它。
             log.debug(
-                '[doh] %s 查询 %s(%s) 连接错误（%s），丢弃连接重试',
+                '[doh] %s 查询 %s(%s) 连接错误（%s），丢连接重试',
                 endpoint, name, _QTYPE_NAME.get(qtype, qtype), type(e).__name__,
             )
             continue
@@ -463,27 +468,50 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
     raise RuntimeError('DoH 查询失败')
 
 def https_record(name: str, endpoints: list[str]) -> HttpsRecord | None:
-    '''查询某个域名的 HTTPS 记录并解析。没有这条记录时返回 None。
+    '''查询某个域名的 HTTPS 记录并解析。**没有**这条记录时返回 None。
 
-    ★ 只问主端点（不并发、不回退）：
-      ECH 配置必须来自权威端点。实测 doh.pub / alidns 对 linux.do
-      返回污染数据（157.240.3.50 / 31.13.85.169），用了会导致握手被 RST。
+    ★ 查询失败抛异常，不再吞成 None（2026-12-06）：
+      旧实现把超时 / HTTP 错误都 return None，上层 EchProvider 就会把
+      「DoH 暂时不可用」误判成「该域名确认不用 ECH」，写进否定缓存，
+      随后的所有请求都走明文 SNI 被 RST——锁屏后 DoH 抖一下就能瘫十分钟。
 
-    ★ 为什么不并发查所有端点（曾经试过）：
-      并发会让污染端点先返回，以及无法区分“哪个端点是权威的”。
-      为避免单端点卡住时等满超时，把 doh.TIMEOUT 从 15 秒降到了 6 秒。
+    ★ 按序尝试 endpoints：任一成功即返回，全部失败抛最后一个异常。
+      仍然不并发：并发会让污染端点先返回，而 ECH 必须来自权威端点
+      （实测 doh.pub / alidns 对 linux.do 返回 157.240.3.50 等污染地址）。
     '''
     if not endpoints:
         return None
-    try:
-        buf = query(endpoints[0], name, TYPE_HTTPS)
-    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
-        log.debug('[doh] HTTPS 记录 %s 查询失败: %s', name, type(e).__name__)
-        return None
-    for rtype, rdata in parse_records(buf):
-        if rtype == TYPE_HTTPS:
-            # 正常情况下只会有一条；有多条时取第一条（通常优先级最高）
-            return parse_https(rdata)
+    last: Exception | None = None
+    for ep in endpoints:
+        try:
+            buf = query(ep, name, TYPE_HTTPS)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+            last = e
+            log.debug('[doh] HTTPS 记录 %s 经 %s 查询失败（%s）', name, ep, type(e).__name__)
+            continue
+        try:
+            records = parse_records(buf)
+        except ValueError as e:
+            # 报文损坏 → 换下一个端点，而不是直接判「无记录」
+            last = e
+            log.debug('[doh] HTTPS 记录 %s 经 %s 解析失败（%s）', name, ep, type(e).__name__)
+            continue
+        for rtype, rdata in records:
+            if rtype == TYPE_HTTPS:
+                try:
+                    return parse_https(rdata)
+                except ValueError as e:
+                    last = e
+                    log.debug(
+                        '[doh] HTTPS 记录 %s 经 %s 的 rdata 解析失败（%s）',
+                        name, ep, type(e).__name__,
+                    )
+                    break
+        else:
+            # 查询成功但确实没有 HTTPS 记录：这才是「该域名不用 ECH」
+            return None
+    if last is not None:
+        raise last
     return None
 
 
@@ -497,10 +525,11 @@ def addresses(
 ) -> list[str]:
     '''查询域名的 IPv4（A）或 IPv6（AAAA）地址。
 
-    ★ multi=False（默认）：只在第一个可用的端点查一次——保持原有行为。
+    ★ multi=False（默认）：**按序**尝试端点，第一个成功即返回（不并发）。
       用于 linux.do / idcflare.com 这类“目前已经很好”的域名：
-      实测多端点合并会引入国内 DoH 返回的污染 IP（如 104.244.46.5、128.242.245.43），
-      虽然测速能排到最后，但没必要冒这个风险。
+      实测多端点**合并**会引入国内 DoH 返回的污染 IP（如 104.244.46.5、128.242.245.43），
+      虽然测速能排到最后，但没必要冒这个风险。按序回退只在前面端点
+      失败时才用到后面的，不会把不同端点的结果混在一起。
 
     ★ multi=True：并发查所有端点并合并去重。只给 GitHub 用：
       github.com 的 DNS 只返回 1 条 A 记录，而不同 DoH 服务给的 IP 还不一样
@@ -523,12 +552,21 @@ def addresses(
         return out
 
     if not multi:
-        # ★ 只问主端点，绝不回退（与 multi=True 的关键区别）。
-        #   实测 doh.pub / alidns 对 linux.do 返回污染 IP
-        #   （157.240.3.50 / 31.13.85.169），用它建 TLS 会直接 RST。
-        #   宁可解析失败（有明确报错），也不能拿污染 IP 去撞墙。
-        buf = query(endpoints[0], name, qtype)
-        return harvest(buf)
+        # ★ 按序尝试：仍然绝不把不同端点的结果合并——后者会引入
+        #   国内 DoH 对 linux.do 的污染 IP（157.240.3.50 / 31.13.85.169），
+        #   用它建 TLS 会直接 RST。这里只在前面的端点失败时才用后面的。
+        last: Exception | None = None
+        for ep in endpoints:
+            try:
+                return harvest(query(ep, name, qtype))
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+                last = e
+                log.debug(
+                    '[doh] A 记录 %s 经 %s 查询失败（%s）', name, ep, type(e).__name__,
+                )
+        if last is not None:
+            raise last
+        return []
 
     seen: list[str] = []
     errors: list[str] = []

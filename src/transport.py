@@ -644,6 +644,28 @@ def _is_fastly_only(host: str) -> bool:
     return any(h == s or h.endswith('.' + s) for s in _FASTLY_ONLY_SUFFIXES)
 
 
+# 必须依赖 ECH 的域名后缀。
+# ★ 不能用「非 GitHub 且非 Fastly」反推：jsDelivr 镜像（raw 的转发目标）
+#   也满足这个条件，但它没有 ECH 也能明文直连；误判会让镜像全部直接失败。
+# 新增启用 ECH 的站点时，这里必须同步。
+_ECH_REQUIRED_SUFFIXES = ('linux.do', 'idcflare.com')
+
+
+def needs_ech(host: str) -> bool:
+    '''该域名是否**必须**依赖 ECH 才能连上。
+
+    只有 linux.do / idcflare 家族（Cloudflare + 启用 ECH）：它们的明文 SNI
+    会被直接 RST。GitHub 系只是 DNS 污染、Fastly 托管的只走镜像、
+    jsDelivr 镜像本身明文可直连，都不属于这一类。
+
+    ★ 2026-12-06 新增：ECH 拿不到时用它决定「快速失败」还是「继续尝试」。
+      对必须 ECH 的域名，拿不到配置时去跑明文握手只会白等两轮探测
+      （实测每次 30~300ms 就被 RST，还附带 10s 冷却），不如直接报错等下次重取。
+    '''
+    h = host.lower().rstrip('.')
+    return any(h == s or h.endswith('.' + s) for s in _ECH_REQUIRED_SUFFIXES)
+
+
 def _sample_cidr(cidr: str, limit: int) -> list[str]:
     '''从一个网段里取样候选 IP。
 
@@ -2562,6 +2584,15 @@ class _H2Pool:
 
           预检失败就把这个 IP 记入 skip，让 open_tls 换下一个候选。
         '''
+        # ★ 需要 ECH 的域名拿不到 ECH 时直接失败（2026-12-06）：
+        #   实测 linux.do / idcflare 的明文 SNI 在 30~300ms 内就被 RST，
+        #   跑完两轮探测 + 10s 冷却只会让用户看到「转圈→打不开」。
+        #   ★ 不进冷却：冷却会把「配置暂时缺失」错记成「网络不可用」，
+        #   导致 DoH 恢复后还要多等 10s；下一次请求会重新取 ECH（否定缓存仅 60s）。
+        if ech_bytes is None and needs_ech(host):
+            raise RuntimeError(
+                f'{host} 未取得 ECH 配置（DoH 暂不可用），已跳过明文重试'
+            )
         # ★ 上次全失败且还在冷却期：直接把异常报回去，不再跑一遍 7~10 秒。
         #   实测全断场景下用户连续刷新，每次都白等两轮探测。
         _cd = _fail_until.get(host, 0.0)
@@ -2919,6 +2950,20 @@ class _H2Pool:
         if lst:
             log.debug('[learn] %s 已丢弃池中 %d 条会话（跟学习记录一起重学）', host, len(lst))
 
+    def drop_all(self) -> None:
+        '''关闭并清空所有域名的会话（锁屏/休眠唤醒后重建）。
+
+        ★ 为什么连池一起丢：休眠后 socket 已经死了，但进程看不到 FIN，
+          `_pick_locked` 仍会把它们当成可用会话返回，前几个请求会各等一轮超时。
+        '''
+        with self._lock:
+            sessions = [s for lst in self._sessions.values() for s in lst]
+            self._sessions.clear()
+        for s in sessions:
+            s.close()
+        if sessions:
+            log.debug('[pool] 已清空全部会话（%d 条）', len(sessions))
+
 
 _pool: _H2Pool | None = None
 _pool_lock = threading.Lock()
@@ -2948,6 +2993,21 @@ def _pool_drop_host(host: str) -> None:
     pool = _pool
     if pool is not None:
         pool.drop_host(host)
+
+
+def reset_learning() -> None:
+    '''清空所有学习状态并丢弃池内会话（锁屏/长空闲唤醒后由 proxy 调用）。
+
+    ★ 休眠/锁屏后缓存与连接都可能已经失效：IP 可能已切、socket 已死、
+      ECH 可能刚好过期。与其让第一个请求逐项撞上去，不如一次重建。
+    '''
+    _good_ip.clear()
+    _ip_cache.clear()
+    _biz_fail.clear()
+    _fail_until.clear()
+    pool = _pool
+    if pool is not None:
+        pool.drop_all()
 
 
 def warm(

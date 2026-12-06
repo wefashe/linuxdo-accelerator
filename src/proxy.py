@@ -408,6 +408,43 @@ def _rewrite_mirror(
 # provider.get 再 transport.request（内部 resolve_ips），等于白等较小那个。
 # 实测 ECH 约 600ms、解析约 272ms。只有首次访问才真的耗时（之后都命中缓存），
 # 而首次恰恰是用户感知最强的那一次。
+
+# 空闲重置：距上次请求超过 `idle_reset_seconds` 就重建上游状态。
+# ★ 为什么需要：用户锁屏/休眠一下午后，进程里可能留着已死的 socket、
+#   已过期的 ECH（TTL 1 小时）和旧 IP；而唤醒后的网络往往刚恢复。
+#   第一个请求逐个撞上去，就会触发「过期 + 超时 + 明文 RST + 冷却」的连锁。
+_idle_lock = threading.Lock()
+_last_activity = time.time()
+# ECH 缺失提示限频：{host: 上次打印时间}，同一域名 60 秒内只提示一次。
+_ech_missing_logged: dict[str, float] = {}
+
+
+def _maybe_reset_after_idle(cfg: config.Config, provider: config.EchProvider) -> None:
+    '''长时间无访问后重建 ECH 缓存与上游学习状态（锁屏/休眠场景）。'''
+    global _last_activity
+    now = time.time()
+    with _idle_lock:
+        idle = now - _last_activity
+        _last_activity = now
+    if idle < cfg.idle_reset_seconds:
+        return
+    log.info('已有 %.0f 分钟无访问，重建上游连接与加密配置', idle / 60)
+    try:
+        provider.clear()
+        transport.reset_learning()
+    except Exception as e:  # noqa: BLE001  重置失败不该阻断本次请求
+        log.debug('[idle] 重建上游状态失败: %s', e)
+
+
+def _log_ech_missing(host: str, src: str) -> None:
+    '''ECH 缺失的提示限频：同名 60 秒内只打一条，避免刷屏。'''
+    now = time.time()
+    if now - _ech_missing_logged.get(host, 0.0) < 60:
+        return
+    _ech_missing_logged[host] = now
+    log.warning('%s 未取得 ECH 配置（%s），已跳过明文尝试；恢复后会自动重试', host, src)
+
+
 _prefetch_pool: ThreadPoolExecutor | None = None
 _prefetch_pool_lock = threading.Lock()
 
@@ -438,6 +475,11 @@ def _prefetch(
     f_ips = pool.submit(transport.resolve_ips, host, cfg)
     ech_bytes, src = f_ech.result()
     t_ech = (time.time() - t0) * 1000
+    # ★ 需要 ECH 的域名没拿到配置时，调用方会立即快速失败，
+    #   这里就不必等 IP 解析（实测会白等 1~3s）。取消不掉已开跑的查询，
+    #   但至少不把等待转嫁给用户。
+    if ech_bytes is None and transport.needs_ech(host):
+        return ech_bytes, src
     ips_ok = True
     try:
         f_ips.result(timeout=8.0)
@@ -541,6 +583,12 @@ def _fetch_via_mirrors(
 
         ech_bytes, src = _prefetch(req_host, cfg, provider)
         log.debug('[proxy] → %s %s Host=%s ECH=%s', method, req_path, req_host, src)
+        # ★ 需要 ECH 的域名拿不到配置时直接失败（2026-12-06）：
+        #   它的明文 SNI 必被 RST，探测只会白等两轮并进 10s 冷却。
+        #   下一次请求会重新取 ECH（否定缓存仅 60s）。
+        if ech_bytes is None and transport.needs_ech(req_host):
+            _log_ech_missing(req_host, src)
+            raise RuntimeError(f'{req_host} 未取得 ECH 配置，请稍后重试')
         # 不再单独打“没有 ECH”的提示：上面 → 那行的 ECH 字段已经说明原因，
         # 而它会在每个请求上重复一遍，把日志刷满。
 
@@ -588,6 +636,7 @@ def _fetch_upstream(
       ③ raw_direct_first=True → 反过来，直连优先、镜像兜底。
     其它域名只请求一次（不重写）。
     '''
+    _maybe_reset_after_idle(cfg, provider)
     is_raw = host == 'raw.githubusercontent.com'
 
     # ── ① 带 token：只能直连，绝不发给镜像 ────────────────
@@ -1445,6 +1494,14 @@ def _warm(cfg: config.Config, provider: config.EchProvider) -> None:
                     )
                     return
                 raw, _src = provider.get(host)
+                # ★ 需要 ECH 的域名在拿不到配置时跳过预热（2026-12-06）：
+                #   否则 warm → _new 会直接抛错，日志里反复出现预热失败；
+                #   首页仍放行浏览器，避免让用户白等 5 秒。
+                if raw is None and transport.needs_ech(host):
+                    log.debug('[warm] 跳过预热 %s：未取得 ECH 配置（不阻塞浏览器）', host)
+                    if host == DEFAULT_HOME_HOST:
+                        _home_warmed.set()
+                    return
                 # ★ 默认首页同步等握手（wait=True），完成后放行浏览器；
                 #   其他域名保持异步，不阻塞预热队列。
                 is_home = host == DEFAULT_HOME_HOST

@@ -143,7 +143,9 @@ ca / doh / ech / elevate / notice：无内部依赖
 | `proxy_domains` | 49 个 | linux.do / idcflare 家族、GitHub 主域与常用子域、`ghcr.io`、`githubstatus.com`、`api.githubcopilot.com`、4 个 `*.pkg.github.com`；hosts 精确匹配，子域必须逐个列出 |
 | `listen_host` / `listen_port` | `127.211.73.84` / `443` | 不用 127.0.0.1，避开本地软件抢端口 |
 | `hosts_ip` | `None` | hosts 指向的 IP；空则用 `listen_host`（`0.0.0.0` / `::` 会替换为 `127.0.0.1`） |
-| `ech_cache_ttl` | `3600` | ECH 配置缓存 |
+| `ech_cache_ttl` | `3600` | ECH 配置缓存（正结果） |
+| `ech_negative_ttl` | `60.0` | 「确认无 ECH」的否定缓存；60s 保证 DoH 短故障后一分钟内自愈 |
+| `idle_reset_seconds` | `1800.0` | 无访问超过该时长（锁屏/休眠后）就重建上游会话与 ECH 缓存 |
 | `connect_timeout` / `tcp_connect_timeout` | `3.0` / `1.5` | TLS 握手 / TCP 建连超时（拆开的原因见 §3） |
 | `probe_timeout` / `probe_top_n` | `2.0` / `15` | h2 预检单候选超时 / 第一轮探测个数 |
 | `max_candidates` / `rank_timeout` | `32` / `1.0` | 单域名候选上限 / 测速排序预算 |
@@ -162,17 +164,18 @@ ca / doh / ech / elevate / notice：无内部依赖
 
 **EchProvider（四级回退 + 单飞）**
 
-1. 内存缓存（命中 0 次网络）——含**否定缓存**（确认无 ECH，TTL = `min(ech_cache_ttl, 600)`），
-   否则 GitHub 每个请求都要花 ~600ms 重查 DoH。
+1. 内存缓存（命中 0 次网络）——含**否定缓存**（确认无 ECH，TTL = `ech_negative_ttl` = 60s），
+   否则 GitHub 每个请求都要花 ~600ms 重查 DoH。60s 是为了让 DoH 短暂故障后**一分钟内自愈**。
 2. 查目标域名 HTTPS RR。
 3. 查 `ech_fallback_domain`（仍用**原 host** 选端点）：CF 全球边缘共用同一组密钥，
    实测 linux.do 与 jsdelivr.com 的 ECHConfigList 逐字节相同。
 4. 用过期的旧缓存兜底（宁旧不无）。
 
-- **第③级的真实触发条件**：只有目标域名查询抛出解析错误（`ValueError`）时才会回退。
-  网络超时 / HTTP 错误会被 `doh.https_record` 吞成 `None`，上层当成「确认无 ECH」写入
-  否定缓存（600s），不会查备用域名。这个语义把「查询失败」与「确实没有 ECH」合并了，
-  与「DoH 挂了就走备用」的直觉不同，见 §4.1。
+- **失败与「无记录」已分离（2026-12-06）**：`doh.https_record` 查询失败时**抛异常**，
+  `EchProvider._fetch` 捕获后只记录原因、**不写否定缓存**；只有「查询成功但没有 HTTPS 记录 /
+  ech 参数为空」才写否定缓存。第③级备用域名回退只在**报文解析类失败**（`ValueError`）时执行——
+  端点级失败（超时 / HTTP 错误）说明同一端点已不可用，再问一次只是白等一倍超时。
+  这修掉了「端点超时 → 当成无 ECH → 明文 SNI 被 RST → 长时间瘫痪」的放大器（原缺陷见 §4.1）。
 - `describe(host)`：`ech` 子命令使用的可读摘要；解析失败只影响显示，不会让命令崩掉。
 - 单飞锁 `_ech_lock(host)`：同域名并发首访只一个线程查 DoH，其余等锁后重查缓存；
   `use_cache=False` 时强制刷新、不占锁。
@@ -190,9 +193,9 @@ ca / doh / ech / elevate / notice：无内部依赖
 | `build_query(name, qtype)` | 手写查询报文：头部 12 字节（ID 固定 `0x1234`、标志 `0x0100` 即 RD=1、问题数 1）、qname 长度前缀编码、qtype + qclass=IN |
 | `parse_records(buf)` | 校验 RCODE=0，跳过问题区，按「类型/类/TTL/rdlen」切出答案数据 |
 | `parse_https(rdata)` | 解析 HTTPS RR：优先级、target、参数键 1=alpn / 4=ipv4hint / 5=ech / 6=ipv6hint |
-| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=6.0`；连接类错误重试一次，超时不重试；HTTP 非 200 抛 `RuntimeError`，不重试 |
-| `https_record(name, endpoints)` | **只问 `endpoints[0]`**，不并发、不回退；查询失败返回 `None`，报文解析错误（`ValueError`）向上抛；多条 HTTPS 记录取第一条 |
-| `addresses(name, endpoints, qtype, want, total_timeout, multi)` | 默认 `want=3`、`total_timeout=5.0`；`multi=False` 只问首端点、异常直接上抛；`multi=True` 并发全部端点、单点失败仅 debug、够 `want` 个提前返回、全败抛 `RuntimeError`、总超时后返回已收集候选 |
+| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=4.0`；超时与连接类错误都**换新连接重试一次**（共 2 次）；HTTP 非 200 抛 `RuntimeError`，不重试 |
+| `https_record(name, endpoints)` | **按序尝试全部端点**；全部失败抛最后一个异常（不再吞成 `None`）；查询成功但没有 HTTPS 记录返回 `None`；报文损坏则换下一个端点；多条记录取第一条 |
+| `addresses(name, endpoints, qtype, want, total_timeout, multi)` | 默认 `want=3`、`total_timeout=5.0`；`multi=False` 按序尝试端点、全败抛异常；`multi=True` 并发全部端点、单点失败仅 debug、够 `want` 个提前返回、全败抛 `RuntimeError`、总超时后返回已收集候选 |
 
 **实现要点**
 
@@ -216,7 +219,10 @@ ca / doh / ech / elevate / notice：无内部依赖
   下一次复用这条连接会错位。
 - hint 解析上界用 `range(0, len(val) - 3, 4)` / `- 15, 16)`，尾部不足一个地址的残片直接丢弃，
   否则 `ipaddress` 构造会抛错，把整条 HTTPS RR 解析弄挂。
-- `TIMEOUT` 从 15s 降到 6s 是刻意的：`https_record` 串行只问一个端点，最长等待就是这一个超时。
+- `TIMEOUT` 从 15s → 6s → 4s：实测唯一可用权威端点正常时 1s 内返回，4s 足够；配合「超时后换连接重试一次」，
+  最坏 8s，而不是旧实现的「一次超时就放弃」。实测端点结论：`cloudflare-dns.com` / `dns.google` /
+  `dns.quad9.net` / `dns.adguard-dns.com` 全部超时或被 RST，`doh.pub` 返回空 ech（会诱导明文 SNI 而不可用），
+  因此默认端点列表仍只有 oaifree，但代码保留多端点回退机制。
 
 ### 2.3 src/ech.py — ECHConfig 解析
 
@@ -336,6 +342,16 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 - HEAD 兜底跳过条件：≥90% 候选卡在 connect 层（`_all_connect_failed`）时跳过；
   第 1 轮候选数 > `probe_top_n` 时直接进第 2 轮，不跑 HEAD 兜底。
 
+**ECH 缺失时的快速失败与空闲重置（2026-12-06）**
+
+- `needs_ech(host)`：只看 `linux.do` / `idcflare.com` 两个后缀（`_ECH_REQUIRED_SUFFIXES`）。
+  **不能**用「非 GitHub 非 Fastly」反推——jsDelivr 镜像也满足那个条件，但它明文可直连，
+  误判会让 raw 镜像全部直接失败。
+- ECH 为 `None` 且 `needs_ech` 为真时，`_new` 直接抛「未取得 ECH 配置」并**不进冷却**：
+  这类域名的明文 SNI 必被 RST，探测只会白等两轮；下一次请求会重新取 ECH（否定缓存仅 60s）。
+- `reset_learning()`：清空 `_good_ip` / `_ip_cache` / `_biz_fail` / `_fail_until` 并丢弃池内全部会话，
+  由 proxy 在检测到长时间无访问后调用。
+
 **`_new` 两轮建会话**
 
 - 先试 `_good_ip`（`_try_learned`：只做 HEAD 存活检查；连接层失败**不重试**，预检失败重试 1 次）。
@@ -371,6 +387,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | `[pool]` | 会话池 |
 | `[meta]` | meta API |
 | `[tls]` / `[doh]` / `[dns]` / `[warm]` / `[h2]` | TLS / DoH / 系统 DNS / 预热 / h2 |
+| `[idle]` | 长时间无访问后的重建（proxy 调用 transport/provider，只打 INFO） |
 
 ### 2.5 src/proxy.py — 本地 TLS 终结代理（核心调度层）
 
@@ -392,6 +409,10 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 - raw 直连：`_RAW_UNUSABLE_REDIRECTS` 含 301/302/303/307/308 与 5xx 视为不可用 → 换路；
   **304 豁免并透传**（条件请求的正常语义，说明该 IP 确实服务此 host）；4xx 保留真实语义。
   放弃流式响应时必须显式 `close()` 上游 body 迭代器，否则要等 GC 才 reset。
+- `_fetch_upstream` 每次进入先调 `_maybe_reset_after_idle`：距上次访问超过 `idle_reset_seconds`（30 分钟，
+  覆盖锁屏/休眠）就清 ECH 缓存与 transport 学习记录，避免「缓存正好过期 + 网络刚恢复」叠加。
+- ECH 缺失且 `transport.needs_ech(host)` 为真时直接失败并提示（同名提示 60s 内只打一条），
+  不再用明文 SNI 去撞 RST；`_prefetch` 也不再等 IP 解析（实测白等 1~3s）。
 - `_rewrite_mirror`：`/<u>/<r>/<b>/<path>` → `/gh/<u>/<r>@<b>/<path>`；
   **已知局限**：分支名含 `/` 时无法区分分支与路径（raw URL 本身有歧义）。
 - `_prefetch`：ECH 与 IP 解析并行（实测 ECH 600ms、解析 272ms），线程池 `max_workers=4`；
@@ -727,7 +748,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | utls 而非 stdlib ssl | BoringSSL | 只有它实现 ECH；CPython 3.12 的 `ssl` 不支持 |
 | 配置全内置 | 无配置文件 | 满足「除日志与证书外不生成文件」；代价是用户不能调参，改参数必须改代码并重新打包 |
 | ECH 缓存只在内存 | 不落盘 | 同上；代价是每次启动重查（每域名 0.2~0.7s，常驻只付一次） |
-| 否定缓存 | GitHub 域缓存「无 ECH」10 分钟 | 否则每个请求花 ~600ms 重查 DoH，一页几十个资源就是把 DoH 打到限流 |
+| 否定缓存 | 域名缓存「无 ECH」60s | 太短会把 DoH 打到限流；太长会让端点短故障变成长时间瘫痪（曾因 600s 导致锁屏后 10 分钟不可用） |
 | 控制令牌不落盘 | 用户名 + 固定盐派生 | 少一个文件；同用户程序理论上能算出并停止加速器（危害有限，不是提权） |
 | 固定控制端口 47823 | 回退随机端口但不落盘 | 代价：回退后的实例不能被 `--stop` 停止、双击也无法置顶；好处是固定端口被别人占用时仍能用上加速 |
 | 双击时不信任任何状态文件 | 只看控制端口 + hosts | 强杀后状态文件不可信；观察真实环境能做到“再双击一次就恢复干净” |
@@ -760,9 +781,8 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
    SNI 又被封，直连必失败」，而 `raw_direct_first` 的注释记录实测「明文 SNI 能握手、
    能拿 200，真正问题是吞吐（~90KB/s vs 镜像 ~443KB/s）」；以 `raw_direct_first` 为准，
    前者待更新。
-6. **DoH 查询失败被当成「无 ECH」**：`doh.https_record` 把网络异常吞成 `None`，
-   `EchProvider._fetch` 据此写 600s 否定缓存，且第③级「查备用域名」不会触发；
-   只有报文解析 `ValueError` 才回退。行为已写入 §2.1，但是否应改代码待定。
+6. ~~**DoH 查询失败被当成「无 ECH」**~~（已修复 2026-12-06）：`doh.https_record` 不再吞异常，
+   失败会抛给 `EchProvider`，不再写否定缓存，并且才会触发第③级备用域名回退。详见 §2.1 / §6。
 7. **`serve_control` 失败不还原 hosts**：`toggle.start` 第 5 步 `hosts.apply` 成功后，
    第 6 步控制端口失败直接报错返回，没有走 `_cleanup()`；此时域名指向本机但 443 无监听。
 8. **`_send_body` 超时后流悬挂**：120s 发送超时只 `return`，不补 END_STREAM 也不 reset，
@@ -847,3 +867,4 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 2026-12-03 | 依据源码核对：修正 §1.4 依赖图、§2.2 `https_record` 异常语义、§2.5 线程池范围与预热候选数、§2.1 meta 等待时长；补 §3 超时拆分、§4.1 新发现的文档不一致 | 本文件 §1.4 / §2.1 / §2.2 / §2.5 / §3 / §4.1 / §6 |
 | 2026-12-03 | 优化三份文档：README 重写为开发者入口（简介 / 卖点 / 环境搭建 / 使用 / 限制），AGENTS.md 修正依赖表并补充文档分工，本文件增加阅读指引并清理已修复的不一致记录 | `README.md`、`AGENTS.md`、本文件 |
 | 2026-12-03 | 按 62 条代码/文档审计结果补写：资源上限、系统 DNS 兜底、业务失败记账、冷却快速失败、h2 发送窗口、本地 h2 流控、304 豁免、`start` 接管副作用、日志前缀表等；§4.1 增补 5 条待修不一致 | 本文件 §1.3 / §2.1–§2.12 / §4.1 / §5 |
+| 2026-12-06 | 修复「锁屏/长空闲后瘫痪」：DoH 失败不再误判无 ECH、否定缓存 60s、同端点重试、ECH 缺失快速失败、空闲重置 | 本文件 §2.1/§2.2/§2.4/§2.5；`doh.py` / `config.py` / `transport.py` / `proxy.py` |
