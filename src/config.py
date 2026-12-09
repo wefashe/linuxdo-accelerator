@@ -58,17 +58,22 @@ log = logging.getLogger(__name__)
 # 两边都不需要手工改第二处。
 
 
+# 版本读取失败时的回退：项目初始版本（而不是 'unknown'，避免界面/日志出现 vunknown）。
+APP_VERSION_FALLBACK = '0.1.0'
+
+
 @functools.lru_cache(maxsize=1)
 def app_version() -> str:
-    '''返回程序版本号；读取失败回退 'unknown'（不影响运行）。'''
+    '''返回程序版本号；读取失败回退初始版本（不影响运行）。'''
     if getattr(sys, 'frozen', False):
-        return _exe_version()
+        v = _exe_version()
+        return v if v and v != 'unknown' else APP_VERSION_FALLBACK
     try:
         # utf-8-sig：手编的 pyproject 可能带 BOM，tomllib 不接受。
         text = (Path(__file__).resolve().parent.parent / 'pyproject.toml').read_text('utf-8-sig')
         return str(tomllib.loads(text)['project']['version'])
     except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-        return 'unknown'
+        return APP_VERSION_FALLBACK
 
 
 def _exe_version() -> str:

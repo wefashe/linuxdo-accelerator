@@ -319,7 +319,7 @@ def _enable_vt_mode() -> bool:
         return False
 
 
-def banner(stream) -> None:
+def banner(stream, version: str = '') -> None:
     '''在控制台最前面打一块标题（居中 + 标题高亮，不带时间戳）。
 
     不走 logging：控制台 Formatter 会给每行加 'HH:MM:SS  ' 前缀，
@@ -335,6 +335,9 @@ def banner(stream) -> None:
 
     标题居中：按显示宽度算（中文占 2 列），否则居中会偏左。
 
+    标题行可选带版本（`vX.Y.Z`）：版本号用 ANSI 暗色（视觉上更小），
+    与标题一起按显示宽度居中，不改变 72 列边界与其它行的对齐。
+
     高亮：_vt_enabled 为真时把标题文字刷成亮青加粗（前景色，不铺背景）。
     早期试过整行青底黑字，但那条色带比日志本身还抢眼，标题反而不够清晰。
     旧版 conhost 开不了 VT 时自动退回纯文本，不会把转义序列喷到屏幕上。
@@ -346,10 +349,20 @@ def banner(stream) -> None:
     rule = '═' * width
     # 显示宽度：中文占 2 列。用 len() 会算成 11，标题就会偏右
     tw = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in title)
-    left = (width - tw) // 2
-    # 只给标题文字上色，空格不管：ANSI 序列不占显示宽度，不影响居中计算
-    shown = f'\x1b[1;96m{title}\x1b[0m' if _vt_enabled else title
-    bar = ' ' * left + shown + ' ' * (width - tw - left)
+    # 版本号用暗色（视觉上「小字」），ASCII 宽度即字符数；
+    # 读取失败时 `app_version()` 已回退初始版本，这里只处理「没传版本」。
+    label = f'v{version}' if version else ''
+    gap = 2 if label else 0
+    vw = len(label)
+    total = tw + gap + vw
+    left = (width - total) // 2
+    if _vt_enabled:
+        shown_title = f'\x1b[1;96m{title}\x1b[0m'
+        shown_ver = f'\x1b[2m{label}\x1b[0m' if label else ''
+    else:
+        shown_title = title
+        shown_ver = label
+    bar = ' ' * left + shown_title + (' ' * gap) + shown_ver + ' ' * (width - total - left)
     try:
         stream.write(f'{rule}\n{bar}\n{rule}\n')
         stream.flush()

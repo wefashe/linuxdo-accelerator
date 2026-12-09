@@ -140,7 +140,8 @@ ca / doh / ech / elevate / notice：无内部依赖
 - 源码运行：`config.app_version()` 读仓库根 `pyproject.toml`（`tomllib` + `lru_cache`，只读一次）。
 - 打包运行：exe 里没有 pyproject，改读 **exe 自身的版本资源**（ctypes）；
   该资源由 `LinuxDo加速器.spec` 在打包时从 pyproject 写入 `version_info.txt`（幂等：版本一致时不改文件）。
-- 读取失败一律回退 `'unknown'`，不影响启动。
+- 读取失败一律回退初始版本 `APP_VERSION_FALLBACK = '0.1.0'`，不影响启动
+  （界面与日志不会出现 `vunknown`）。
 
 **Config（纯内存，无配置文件）**
 
@@ -670,7 +671,9 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
   （QE 是输入模式位，对输出句柄设置无效）。
 - 复用 cmd / Windows Terminal 时**故意不碰** QE 与鼠标模式：调试场景需要框选复制日志。
 - `banner()` 宽 72 列与 proxy 请求行共享右边界（时间戳 10 + 请求行 62），改一边要同步另一边；
-  标题居中按显示宽度算（中文占 2 列），ANSI 只在 `_enable_vt_mode()` 成功时使用。
+  标题行 = 「LinuxDo 加速器」+ 空格 + 「vX.Y.Z」（版本号用 ANSI 暗色，视觉上更小），
+  整行按显示宽度居中（中文占 2 列）；ANSI 只在 `_enable_vt_mode()` 成功时使用，
+  版本读取失败时由 `app_version()` 回退为初始版本 `0.1.0`。
 - `info` 用 `MessageBoxTimeoutW` 3 秒自动消失；`error` / `warn` 不设超时，必须用户确认。
   弹窗内容进日志时用 `_one_line` 压成一行，避免打乱控制台结构。
 - `MessageBoxTimeoutW` 缺失或调用失败时回退普通 `MessageBoxW`（无超时）：`info` 的 3 秒

@@ -241,7 +241,7 @@ def start(cfg: config.Config) -> int:
     config.milestone(2, 7, '控制台', user_visible=stream is not None)
     if stream is not None:
         config.configure_logging(config.is_verbose(), console_stream=stream)
-        notice.banner(stream)
+        notice.banner(stream, config.app_version())
 
     # ★ 抢单实例锁。必须在动 hosts / 证书之前 ——
     # 否则两个实例都会去改 hosts，最后互相对不清。
