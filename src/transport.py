@@ -123,6 +123,19 @@ _biz_fail: dict[str, int] = {}
 _FAIL_COOLDOWN = 10.0
 _fail_until: dict[str, float] = {}
 
+# 命中类日志限频：{key: 上次打印时间}，同一键 60s 内只记一条。
+# ★ key 形如 'ip:linux.do' / 'pool:linux.do'。每条请求都会命中一次，
+#   全打出来实测占日志 22%（原先 2MB 只能存 20 分钟）；异常 / 失败类日志不限频。
+_hit_logged: dict[str, float] = {}
+
+
+def _log_hit_later(key: str, msg: str, *args) -> None:
+    now = time.time()
+    if now - _hit_logged.get(key, 0.0) < 60:
+        return
+    _hit_logged[key] = now
+    log.debug(msg, *args)
+
 
 def _note_biz_fail(host: str, ip: str) -> None:
     '''真实请求失败时调用。同一 IP 连续两次失败才剔除学习记录。'''
@@ -279,7 +292,7 @@ def resolve_ips(host: str, cfg: Config) -> list[str]:
     now = time.time()
     cached = _ip_cache.get(host)
     if cached and now - cached[0] < _IP_CACHE_TTL:
-        log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+        _log_hit_later(f'ip:{host}', 'IP 缓存命中 %s -> %s', host, cached[1])
         return cached[1]
     # 单飞：同域名同时只让一个线程查 DoH，其余等它的结果
     with _ip_lock(host):
@@ -287,7 +300,7 @@ def resolve_ips(host: str, cfg: Config) -> list[str]:
         now = time.time()
         cached = _ip_cache.get(host)
         if cached and now - cached[0] < _IP_CACHE_TTL:
-            log.debug('IP 缓存命中 %s -> %s', host, cached[1])
+            _log_hit_later(f'ip:{host}', 'IP 缓存命中 %s -> %s', host, cached[1])
             return cached[1]
         ips = _resolve_ips_fresh(host, cfg)
         if ips:
@@ -2080,9 +2093,16 @@ class _H2Pool:
 
     @staticmethod
     def _forget_learned(host: str) -> None:
-        '''丢掉该域名的学习记录与候选缓存（下次重新解析 + 测速）。'''
+        '''丢掉「学到的 IP」与失败计数，但**保留候选缓存**。
+
+        ★ 2026-12-09：不再清 `_ip_cache`。实测 idcflare.com 出现
+          「已学 IP 单次握手超时 + DoH 端点同时 RemoteDisconnected」，
+          旧实现把 3 个候选一起清掉 → 两轮解析都空 → 直接 10s 冷却，
+          一次丢了 69 个 CSS/JS 请求。保留候选后，第 1 轮还能用另两个 IP 重试。
+        ★ 真正的「这个 IP 坏了」由 `_note_biz_fail`（连续 2 次真实请求失败）
+          负责，那里会连候选一起清。
+        '''
         _good_ip.pop(host, None)
-        _ip_cache.pop(host, None)
         _biz_fail.pop(host, None)
 
     def _probe_head(self, host: str, sess: _H2Session) -> None:
@@ -2773,15 +2793,18 @@ class _H2Pool:
                     '[pick] %s 第%d轮：%d 个候选全部失败（耗时 %.0fms）',
                     host, round_no + 1, min(len(ips), probe_limit), t_pick_ms,
                 )
-            if round_no == 0:
-                # 这一轮全失败 → 清 IP 缓存，下一轮重新解析 + 测速
+            if round_no == 0 and ips:
+                # 解析成功但探测全失败 → 清缓存重解析（候选可能已过期）
                 _ip_cache.pop(host, None)
                 log.debug('[learn] %s 首轮全失败，清 IP 缓存重新解析后重试', host)
+            elif round_no == 0:
+                # 候选为空 = 解析失败：保留缓存，第 2 轮还能命中旧候选
+                log.debug('[learn] %s 首轮候选为空（解析失败），保留 IP 缓存供第 2 轮', host)
         # ★ 进入冷却：接下来的请求直接快速失败，不再白等 7~10 秒。
-        #   先清掉「学到的 IP」和候选缓存，冷却结束后会重新解析。
         _fail_until[host] = time.time() + _FAIL_COOLDOWN
         _good_ip.pop(host, None)
-        _ip_cache.pop(host, None)
+        # ★ 保留 _ip_cache（2026-12-09）：冷却结束时若 DoH 仍不可用，
+        #   还能用这批旧候选重试，不必干等解析恢复。
         log.debug(
             '[new] %s 两轮全失败，进入 %.0fs 冷却（期间快速失败）',
             host, _FAIL_COOLDOWN,
@@ -2891,7 +2914,8 @@ class _H2Pool:
         with self._lock:
             sess = self._pick_locked(host)
             if sess is not None:
-                log.debug(
+                _log_hit_later(
+                    f'pool:{host}',
                     '[pool] %s 直接复用池中会话 ip=%s inflight=%d',
                     host, sess.ip, sess.inflight,
                 )

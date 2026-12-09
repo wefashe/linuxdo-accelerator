@@ -1,6 +1,6 @@
 [project]
 name = "linuxdo-accelerator"
-version = "0.1.0"
+version = "0.1.1"
 description = "LinuxDo 本地加速器：DoH 取 ECH 配置 + 本地 TLS 终结代理"
 readme = "README.md"
 authors = [

@@ -232,6 +232,7 @@ def start(cfg: config.Config) -> int:
     config.milestone(1, 7, '环境',
                      listen=f'{cfg.listen_host}:{cfg.listen_port}',
                      verbose=config.is_verbose(), cert_dir=str(cert_dir))
+    config.log_snapshot(cfg)
 
     # 到这里已经是管理员进程了，才创建控制台——避免提权前后各闪一个窗口
     stream = notice.ensure_console()
@@ -361,7 +362,9 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
     quiet=True 供 uninstall 使用：那个流程会自己汇报结果，不需要中间提示。
     '''
     stopped = False
-    if instance.is_running(cfg):
+    running = instance.is_running(cfg)
+    config.milestone(1, 3, '停止：通知实例', running=running)
+    if running:
         stopped = instance.send_stop(cfg)
         # 等常驻进程真正退出（它会自己还原 hosts）。
         # 50 × 0.1s = 最多等 5 秒：足够它走完 cleanup，又不至于让用户干等。
@@ -369,6 +372,8 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
             if not instance.is_running(cfg):
                 break
             time.sleep(0.1)
+    config.milestone(2, 3, '停止：等实例退出', stopped=stopped,
+                     alive=instance.is_running(cfg))
 
     if hosts.has_block():
         # 常驻进程没能自己清理（崩溃残留），需要管理员权限兜底
@@ -397,6 +402,7 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
         )
         return 1
 
+    config.milestone(3, 3, '停止：完成', hosts_block=hosts.has_block())
     if not quiet:
         notice.info('加速已关闭\n\n网络设置已恢复，浏览恢复正常。' if stopped else '加速已关闭。')
     return 0

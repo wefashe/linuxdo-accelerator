@@ -32,6 +32,7 @@ Cloudflare 全球边缘共用同一组 ECH 密钥。实测 linux.do 和 jsdelivr
 
 from __future__ import annotations
 
+import functools
 import logging
 import logging.handlers
 import os
@@ -41,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,6 +50,93 @@ import doh
 import ech
 
 log = logging.getLogger(__name__)
+
+# ── 版本号：唯一手工修改点是 `pyproject.toml` ──────────────────────
+# 源码运行：直读仓库根的 pyproject.toml；
+# 打包运行：exe 里没有 pyproject，改读 exe 自身的版本资源（其值由
+#   LinuxDo加速器.spec 在打包时从 pyproject 同步进 version_info.txt）。
+# 两边都不需要手工改第二处。
+
+
+@functools.lru_cache(maxsize=1)
+def app_version() -> str:
+    '''返回程序版本号；读取失败回退 'unknown'（不影响运行）。'''
+    if getattr(sys, 'frozen', False):
+        return _exe_version()
+    try:
+        # utf-8-sig：手编的 pyproject 可能带 BOM，tomllib 不接受。
+        text = (Path(__file__).resolve().parent.parent / 'pyproject.toml').read_text('utf-8-sig')
+        return str(tomllib.loads(text)['project']['version'])
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return 'unknown'
+
+
+def _exe_version() -> str:
+    '''从当前 exe 的版本资源里读 FileVersion（打包模式专用）。'''
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        path = sys.executable
+        ver = ctypes.windll.version
+        # 不显式声明 argtypes 时，ctypes 会把 str 转成 c_int 而抛 TypeError。
+        ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        ver.GetFileVersionInfoW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        ver.GetFileVersionInfoW.restype = wintypes.BOOL
+        ver.VerQueryValueW.argtypes = [
+            ctypes.c_void_p, wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+        ]
+        ver.VerQueryValueW.restype = wintypes.BOOL
+
+        size = ver.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return 'unknown'
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return 'unknown'
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT()
+        if not ver.VerQueryValueW(
+            ctypes.cast(buf, ctypes.c_void_p), '\\',
+            ctypes.byref(ptr), ctypes.byref(length),
+        ):
+            return 'unknown'
+
+        class _FixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ('dwSignature', wintypes.DWORD),
+                ('dwStrucVersion', wintypes.DWORD),
+                ('dwFileVersionMS', wintypes.DWORD),
+                ('dwFileVersionLS', wintypes.DWORD),
+                ('dwProductVersionMS', wintypes.DWORD),
+                ('dwProductVersionLS', wintypes.DWORD),
+                ('dwFileFlagsMask', wintypes.DWORD),
+                ('dwFileFlags', wintypes.DWORD),
+                ('dwFileOS', wintypes.DWORD),
+                ('dwFileType', wintypes.DWORD),
+                ('dwFileSubtype', wintypes.DWORD),
+                ('dwFileDateMS', wintypes.DWORD),
+                ('dwFileDateLS', wintypes.DWORD),
+            ]
+
+        info = ctypes.cast(ptr, ctypes.POINTER(_FixedFileInfo)).contents
+        ms, ls = info.dwFileVersionMS, info.dwFileVersionLS
+        # 只取 major.minor.patch：build 段（ls & 0xFFFF）对日志无意义。
+        # 例：python.exe 的 filevers 是 (3, 12, 13150, 0)，会显示成 3.12.13150。
+        return f'{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}'
+    except (AttributeError, OSError, ValueError, TypeError):
+        return 'unknown'
+
+
+# 日志轮转：单文件 5MB、保留 5 份。
+# ★ 2026-12-09 从 2MB×3 提升：实测高频首屏 3 分钟就写满一份，
+#   2MB×3 只能覆盖约 1 小时，排查时关键现场往往已被轮转掉。
+LOG_MAX_BYTES = 5_000_000
+LOG_BACKUP_COUNT = 5
 
 # 这两个变量用来缓存路径计算结果。
 # 原因：导入模块时会连续调用几次 data_dir()，每次都重新算路径 + 建目录
@@ -497,8 +586,8 @@ def configure_logging(
         if file_logging:
             fh = _SafeRotatingFileHandler(
                 _log_path,
-                maxBytes=2_000_000,  # 单文件 2MB
-                backupCount=3,       # 最多留 3 个历史文件（.1 .2 .3）
+                maxBytes=LOG_MAX_BYTES,      # 单文件 5MB
+                backupCount=LOG_BACKUP_COUNT,  # 最多留 5 个历史文件（.1 ~ .5）
                 encoding='utf-8',
             )
         else:
@@ -558,6 +647,25 @@ def milestone(step: int, total: int, stage: str, **kv) -> None:
     '''
     detail = ' '.join(f'{k}={v}' for k, v in kv.items())
     log.debug('[milestone] %d/%d %s: %s', step, total, stage, detail)
+
+
+def log_snapshot(cfg: Config) -> None:
+    '''把关键参数压成一行 DEBUG，便于回看「当时用的是哪套值」。
+
+    ★ 配置全内置在代码里、不落盘：没有这条快照，旧日志就无法说明
+      当时的 TTL / 超时 / 探测数 / 端点，排查时只能靠猜版本。
+    '''
+    log.debug(
+        '[config] 快照 listen=%s:%s domains=%d doh=%s ech_ttl=%ss neg_ttl=%ss '
+        'idle_reset=%ss doh_timeout=%ss tcp=%ss tls=%ss probe=%dx%s max_cand=%d '
+        'rank=%ss read=%ss verify=%s log=%dx%d',
+        cfg.listen_host, cfg.listen_port, len(cfg.proxy_domains),
+        ','.join(cfg.doh_endpoints), cfg.ech_cache_ttl, cfg.ech_negative_ttl,
+        cfg.idle_reset_seconds, doh.TIMEOUT, cfg.tcp_connect_timeout,
+        cfg.connect_timeout, cfg.probe_top_n, cfg.probe_timeout,
+        cfg.max_candidates, cfg.rank_timeout, cfg.read_timeout,
+        cfg.verify_upstream, LOG_MAX_BYTES, LOG_BACKUP_COUNT,
+    )
 
 
 # ★ 不再有配置文件：所有参数内置在 Config 的默认值里。
@@ -916,6 +1024,20 @@ def _ech_lock(host: str) -> threading.Lock:
         return _ech_locks.setdefault(host, threading.Lock())
 
 
+# 命中类日志限频：{host: 上次打印时间}，同一域名 60s 内只记一条。
+# ★ 每条请求都会命中缓存，全打出来实测占日志 12%（原先 2MB 只能存 20 分钟）；
+#   排查时看首条即可，异常 / 失败类日志不限频。
+_ech_hit_logged: dict[str, float] = {}
+
+
+def _log_ech_hit(host: str) -> None:
+    now = time.time()
+    if now - _ech_hit_logged.get(host, 0.0) < 60:
+        return
+    _ech_hit_logged[host] = now
+    log.debug('[ech] 缓存命中 %s', host)
+
+
 class EchProvider:
     '''负责拿到某个域名的 ECH 配置，并处理缓存与各种回退。
 
@@ -966,7 +1088,7 @@ class EchProvider:
         # 格式，留着等于每个请求命中时都白解码一次）。
         raw = item.get('ech')
         if isinstance(raw, bytes):
-            log.debug('[ech] 缓存命中 %s', host)
+            _log_ech_hit(host)
             return raw
         # 缓存内容坏了 → 当作没有，重新去查
         return None

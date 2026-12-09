@@ -116,7 +116,7 @@ ca / doh / ech / elevate / notice：无内部依赖
 | 输出 | 级别 | 格式 |
 | --- | --- | --- |
 | 控制台 | INFO（`-v` 降到 DEBUG，开发模式 `detailed_console` 直接 DEBUG） | `HH:MM:SS  消息` |
-| 文件 | DEBUG（全收） | `时间.毫秒 级别 pid=… [模块:行号] (线程) 消息`，2MB × 3 份 |
+| 文件 | DEBUG（全收） | `时间.毫秒 级别 pid=… [模块:行号] (线程) 消息`，5MB × 5 份 |
 
 - `_AsyncConsoleStream`：控制台写入丢给 daemon 写线程（队列 8192），**队满丢日志而不阻塞业务线程**。
   原因：Windows 控制台一旦被拖选，所有 `WriteConsole` 阻塞，logging handler 带锁 → 全部 worker 卡死（实测卡 52 分钟）。
@@ -129,6 +129,18 @@ ca / doh / ech / elevate / notice：无内部依赖
 - 文件日志创建失败（`OSError`，如目录只读/磁盘满）只记 debug，退化为纯控制台，不阻断启动。
 - `milestone(step, total, stage, **kv)` 固定输出 `[milestone] n/N 阶段: k=v`，双击路径 7 步、
   `start` 子命令 4 步（两套编号），`Select-String '启动里程碑'` 可串起整条启动链。
+- 每条进程启动首条 INFO 记录 `启动 v0.1.0（exe/源码，Python x.y.z）`；`config.log_snapshot(cfg)`
+  把关键参数压成一行 DEBUG（TTL / 超时 / 探测数 / 端点 / 日志上限）。
+  没有这两条，改过参数后旧日志无法说明当时的值，也分不清跑的是哪一版。
+- 停止路径也有里程碑：`stop()` 3 步（通知实例 → 等待退出 → 还原 hosts）；关窗路径 2 步
+  （清理 → 关闭监听），`total` 不同，日志里能区分。
+
+**版本号（唯一手工修改点 = `pyproject.toml`）**
+
+- 源码运行：`config.app_version()` 读仓库根 `pyproject.toml`（`tomllib` + `lru_cache`，只读一次）。
+- 打包运行：exe 里没有 pyproject，改读 **exe 自身的版本资源**（ctypes）；
+  该资源由 `LinuxDo加速器.spec` 在打包时从 pyproject 写入 `version_info.txt`（幂等：版本一致时不改文件）。
+- 读取失败一律回退 `'unknown'`，不影响启动。
 
 **Config（纯内存，无配置文件）**
 
@@ -193,7 +205,7 @@ ca / doh / ech / elevate / notice：无内部依赖
 | `build_query(name, qtype)` | 手写查询报文：头部 12 字节（ID 固定 `0x1234`、标志 `0x0100` 即 RD=1、问题数 1）、qname 长度前缀编码、qtype + qclass=IN |
 | `parse_records(buf)` | 校验 RCODE=0，跳过问题区，按「类型/类/TTL/rdlen」切出答案数据 |
 | `parse_https(rdata)` | 解析 HTTPS RR：优先级、target、参数键 1=alpn / 4=ipv4hint / 5=ech / 6=ipv6hint |
-| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=4.0`；超时与连接类错误都**换新连接重试一次**（共 2 次）；HTTP 非 200 抛 `RuntimeError`，不重试 |
+| `query(endpoint, name, qtype)` | 单端点查询；连接池复用；`TIMEOUT=4.0`；超时与连接类错误都**换新连接重试一次**（共 2 次），重试前退避 `_RETRY_BACKOFF=0.2s`；HTTP 非 200 抛 `RuntimeError`，不重试 |
 | `https_record(name, endpoints)` | **按序尝试全部端点**；全部失败抛最后一个异常（不再吞成 `None`）；查询成功但没有 HTTPS 记录返回 `None`；报文损坏则换下一个端点；多条记录取第一条 |
 | `addresses(name, endpoints, qtype, want, total_timeout, multi)` | 默认 `want=3`、`total_timeout=5.0`；`multi=False` 按序尝试端点、全败抛异常；`multi=True` 并发全部端点、单点失败仅 debug、够 `want` 个提前返回、全败抛 `RuntimeError`、总超时后返回已收集候选 |
 
@@ -355,9 +367,14 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 **`_new` 两轮建会话**
 
 - 先试 `_good_ip`（`_try_learned`：只做 HEAD 存活检查；连接层失败**不重试**，预检失败重试 1 次）。
+  ★ 失败时只清 `_good_ip` / `_biz_fail`，**保留 `_ip_cache`**（2026-12-09）：旧实现连候选一起清空，
+  遇到「已学 IP 单次超时 + DoH 端点同时 RemoteDisconnected」就变成候选为空 → 直接 10s 冷却，
+  实测 idcflare.com 一次就丢了 69 个 CSS/JS 请求；保留候选后第 1 轮还能用另两个 IP 重试。
 - 第 2 轮清缓存重解析，并把**两轮候选合并去重**（DoH 轮询会换一批 IP），超过 32 就各取一半；
   `probe_timeout` 提到 4.0s（捞回 1.96~2.27s 的“TLS 通但 HTTP 慢”），第 1 轮试过的也重测。
-- 全失败入 10s 冷却并清学习记录；报错文案不写「共 N 个候选」（实际数量随域名变化，会误导）。
+  ★ 第 1 轮「候选为空（解析失败）」时**不清** `_ip_cache`，让第 2 轮命中旧候选。
+- 全失败入 10s 冷却，只清 `_good_ip`、**保留 `_ip_cache`**；报错文案不写「共 N 个候选」
+  （实际数量随域名变化，会误导）。冷却结束后若 DoH 仍不可用，还能用这批旧候选重试。
 - `_spawn_bg_rank`：快速启动后后台再测剩余候选，显著更快（>1.25 倍）才更新 `_good_ip`，
   只在当前会话空闲回收后的**下一条**会话生效。
 - 池：每 host 最多 4 条会话、按 inflight 最小选；取用时顺手回收 closed 或
@@ -388,6 +405,12 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | `[meta]` | meta API |
 | `[tls]` / `[doh]` / `[dns]` / `[warm]` / `[h2]` | TLS / DoH / 系统 DNS / 预热 / h2 |
 | `[idle]` | 长时间无访问后的重建（proxy 调用 transport/provider，只打 INFO） |
+
+**命中类日志限频（2026-12-09）**：`[ech] 缓存命中`、`IP 缓存命中`、`[pool] … 直接复用` 三条
+每条请求都会命中一次，实测合计占日志 34%（约 3.5 行/秒）；当时 2MB 日志约 20 分钟即被轮转
+（现已提升到 5MB×5，见上表）。
+现改为同一域名/键 **60s 内只记一条**（`config._log_ech_hit`、`transport._log_hit_later`），
+排查需要时看首条即可；异常、重试、失败类日志**不限频**。
 
 ### 2.5 src/proxy.py — 本地 TLS 终结代理（核心调度层）
 
@@ -661,6 +684,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 已是管理员 | `start(cfg)` |
 
 **`start()` 七步里程碑**：环境 → 控制台 → 单实例锁 → 根证书 → hosts → 控制端口 → 监听就绪。
+第 1 步之后调 `config.log_snapshot(cfg)` 记参数快照。
 
 - 单实例锁必须在动 hosts / 证书**之前**抢。
 - `serve_control` 失败就**取消启动**：否则会变成停不掉的僵尸实例。
@@ -672,7 +696,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 - `serve_control` 失败时直接报错返回，**不会还原第 5 步已写入的 hosts**（见 §4.1）。
 - 打开浏览器三级降级：`os.startfile` → `webbrowser.open` → 控制台警告手动访问。
 
-**`stop()`**：`send_stop` → 轮询 50×0.1s（最多 5s）等对端退出 → hosts 仍有块则兜底还原
+**`stop()`**：3 步里程碑（通知实例 → 等待退出 → 还原 hosts）：`send_stop` → 轮询 50×0.1s（最多 5s）等对端退出 → hosts 仍有块则兜底还原
 （需要管理员时自我提权）→ 若实例仍在跑则 `warn`「设置已恢复，但后台程序仍在运行」。
 
 **`uninstall()`**：先提权 → `stop(quiet=True)`（不检查返回值，证书必须删）→ `ca.uninstall_ca`。
@@ -757,7 +781,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 探测 15 + 32 候选 | 而不是只测前 5 | GFW 会劫持一批 IP（TCP 能过、ClientHello 被丢），它们延迟反而更低，会把名额占满 |
 | TCP / TLS 超时拆分 | 1.5s / 3.0s | 失败候选多数卡在 TCP 建连（实测中位 215ms、P99 1.3s）；TLS 有 3.3% 的成功握手需 >1.5s（最大 6.6s），合并成一个值会误杀慢但可用的 IP |
 | 超时不重试 | 只重试连接类错误 | Discourse 长轮询故意挂 60s，重试 3 次就是 180s |
-| 日志「不丢比文件小重要」 | 轮转失败继续写 | 文件会超 2MB；否则 Windows 上任何一个外部句柄都会让日志静默停掉 |
+| 日志「不丢比文件小重要」 | 轮转失败继续写 | 文件会超 5MB；否则 Windows 上任何一个外部句柄都会让日志静默停掉 |
 
 ---
 
@@ -845,7 +869,8 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 
 ### P3 交付可维护性
 
-- [ ] `version_info.txt` 与 `pyproject.toml` 版本号同源。
+- [x] `version_info.txt` 与 `pyproject.toml` 版本号同源（已实现：`LinuxDo加速器.spec` 打包时自动同步，
+  运行时 `config.app_version()` 源码读 pyproject、exe 读自身版本资源）。
 - [ ] 最小 changelog（Conventional Commits 中文适配）替代「更新」式提交。
 - [ ] 可选：Windows runner CI，只跑 `ruff` + `pytest` + 可构建。
 - **验收**：改版本号只需一处；提交信息能读出改动范围。
@@ -855,6 +880,8 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 - 新功能开工前：先在本文件对应模块章节写「职责/接口/实现要点/已知坑」，再改 `src/`。
 - 行为变更：同步改「§1.3 三条路径」「§2.x 对应模块」「§6 变更记录」三处，缺一不可。
 - 删除功能：在 §4 记录原因与替代，避免后来者重新加回。
+- 版本递增：每次代码变动交付前把 `pyproject.toml` 的 `version` 升 patch（不兼容改 minor）；
+  `version_info.txt` 由 `LinuxDo加速器.spec` 打包时自动同步，**不手改**。
 
 ---
 
@@ -869,3 +896,6 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 2026-12-03 | 按 62 条代码/文档审计结果补写：资源上限、系统 DNS 兜底、业务失败记账、冷却快速失败、h2 发送窗口、本地 h2 流控、304 豁免、`start` 接管副作用、日志前缀表等；§4.1 增补 5 条待修不一致 | 本文件 §1.3 / §2.1–§2.12 / §4.1 / §5 |
 | 2026-12-06 | 修复「锁屏/长空闲后瘫痪」：DoH 失败不再误判无 ECH、否定缓存 60s、同端点重试、ECH 缺失快速失败、空闲重置 | 本文件 §2.1/§2.2/§2.4/§2.5；`doh.py` / `config.py` / `transport.py` / `proxy.py` |
 | 2026-12-07 | `_prefetch` 等 IP 解析从 8.0s → 2.0s（日志同步改为“2s 内未回，后台继续”），消除 DoH 抖动时 8.9s 的请求延迟 | 本文件 §2.5；`proxy.py` |
+| 2026-12-09 | 修复 idcflare.com 一次 10s 冷却（69 个资源失败）：学习失败/解析失败/进冷却时不再清空 `_ip_cache`；DoH 重试前 0.2s 退避；三条命中类日志改 60s 限频 | 本文件 §2.2/§2.4；`doh.py` / `config.py` / `transport.py` |
+| 2026-12-09 | 日志可诊断性：轮转 2MB×3 → 5MB×5；启动记录版本/构建方式；新增配置快照；停止/关窗路径补里程碑 | 本文件 §2.1/§2.5/§2.11/§2.12；`config.py` / `cli.py` / `toggle.py` / `proxy.py` |
+| 2026-12-09 | 版本号收敛为 `pyproject.toml` 单一来源：`config.app_version()`（源码读 pyproject、exe 读版本资源）+ spec 打包时同步 `version_info.txt` | 本文件 §2.1 / §5；`config.py` / `cli.py` / `LinuxDo加速器.spec` |

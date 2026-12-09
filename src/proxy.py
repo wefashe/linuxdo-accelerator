@@ -1627,6 +1627,7 @@ def serve(
     def _on_ctrl(event: int) -> bool:
         if event in (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN):
             log.info('正在停止…')
+            config.milestone(1, 2, '停止(关窗)：清理', event=event)
 
             # ★★ 顺序至关重要：先清理，再通知主线程退出。
             #
@@ -1641,6 +1642,7 @@ def serve(
                     log.debug('[serve] 关闭时清理失败：%s', e, exc_info=True)
 
             # 清理完成后再让主线程退出
+            config.milestone(2, 2, '停止(关窗)：关闭监听')
             stopping.set()
             try:
                 srv.close()  # 打断 accept

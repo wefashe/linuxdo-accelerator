@@ -9,7 +9,7 @@
 ## 0. 工作流程（每次任务必走）
 
 顺序固定：**列方案（通俗中文，含影响范围与验收）→ 用户确认 → 更新 `plan.md` →
-按 `plan.md` 写代码 → 复查（影响面 / 注释 / 日志 / 死代码）→ 清理临时文件**。
+按 `plan.md` 写代码 → 复查（影响面 / 注释 / 日志 / 死代码）→ 递增版本 → 清理临时文件**。
 用户确认之后才动 `src/`。完整规则见 `plan.md` §0；日志格式见 `plan.md` §2.1
 「日志（一条日志，两种读者）」。
 
@@ -67,6 +67,11 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 `sys.path`），不能 `python -m src.cli`。
 
 ## 4. 硬性约束
+
+**版本号（每次代码变动都递增）：** 唯一手工修改点是 `pyproject.toml` 的 `version`
+（修复/小改动 patch +1，不兼容改 minor）。`version_info.txt` 由打包时
+`LinuxDo加速器.spec` 自动同步，**不要手改**；源码与 exe 都通过 `config.app_version()`
+读版本，日志首行 `启动 vX.Y.Z` 可直接核对。
 
 1. **不新增本地文件**：除 `%LOCALAPPDATA%\linuxdo-accelerator\` 下的证书与
    `%TEMP%\linuxdo-accelerator\logs\` 下的日志外，程序不得写任何文件。

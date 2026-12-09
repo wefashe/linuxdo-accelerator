@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import platform
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -165,6 +166,7 @@ def cmd_start(a: argparse.Namespace) -> int:
     config.milestone(1, 4, '环境',
                      listen=f'{cfg.listen_host}:{cfg.listen_port}',
                      verbose=config.is_verbose(), cert_dir=str(cert_dir))
+    config.log_snapshot(cfg)
     log.info('提示：先执行 hosts on 并信任本地 CA，再用浏览器访问 https://linux.do')
     if not hosts.has_block():
         log.warning('hosts 尚未指向本代理，浏览器不会走这里')
@@ -391,6 +393,13 @@ def _run() -> int:
     ap = build_parser()
     a = ap.parse_args()
     setup_logging(a.verbose)
+    # 日志里没有版本就无法确认「跑的是哪一版」（只能用 pid / exe 时间猜）。
+    log.info(
+        '启动 v%s（%s，Python %s）',
+        config.app_version(),
+        'exe' if getattr(sys, 'frozen', False) else '源码',
+        platform.python_version(),
+    )
 
     # 清理上次被强杀遗留的 onefile 解压目录（每个约 35 MB）。
     # 放在日志配置之后：清理结果要能写进文件，也只在打包运行时生效。

@@ -44,6 +44,7 @@ import logging
 import queue
 import struct
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -417,6 +418,12 @@ def _post_once(conn: http.client.HTTPSConnection, endpoint: str, body: bytes) ->
     return data
 
 
+# 重试前的短暂退避（秒）。
+# ★ 端点主动断开（RemoteDisconnected / 限流）时，立即重连很可能撞上同一个限制；
+#   退避 0.2s 让端点有机会恢复，同时不会明显拖慢用户（总预算只多 0.2s）。
+_RETRY_BACKOFF = 0.2
+
+
 def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
     '''向**一个** DoH 服务器发一次查询，返回原始响应字节。
 
@@ -435,7 +442,7 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
             data = _post_once(conn, endpoint, body)
         except TimeoutError as e:
             # ★ 超时也重试一次（换新连接）：实测该端点会出现「单次卡住无响应、
-            #   第二次就通」的情况。总预算 2×TIMEOUT=8s，比「一次超时即放弃、
+            #   第二次就通」的情况。总预算 2×TIMEOUT+退避，比「一次超时即放弃、
             #   随后整条链路当成无 ECH、明文 SNI 被 RST」便宜得多。
             last = e
             _drop_conn(endpoint, conn)
@@ -443,9 +450,8 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
                 '[doh] %s 查询 %s(%s) 超时（第 %d/2 次），换连接重试',
                 endpoint, name, _QTYPE_NAME.get(qtype, qtype), attempt + 1,
             )
-            continue
         except (http.client.HTTPException, OSError) as e:
-            # 连接类错误（空闲连接被服务端关掉等）：丢弃后重试一次
+            # 连接类错误（空闲连接被服务端关掉/限流断开等）：丢弃后重试一次
             last = e
             _drop_conn(endpoint, conn)
             # ★ 这条日志很重要：重试后若成功，上层完全看不到
@@ -454,10 +460,14 @@ def query(endpoint: str, name: str, qtype: int = TYPE_HTTPS) -> bytes:
                 '[doh] %s 查询 %s(%s) 连接错误（%s），丢连接重试',
                 endpoint, name, _QTYPE_NAME.get(qtype, qtype), type(e).__name__,
             )
-            continue
-        # 成功：连接健康，归还池里供后续查询复用
-        _put_conn(endpoint, conn)
-        return data
+        else:
+            # 成功：连接健康，归还池里供后续查询复用
+            _put_conn(endpoint, conn)
+            return data
+        # 走到这里说明本次失败、准备换新连接重试；先短暂退避，
+        # 避免立即重连撞上端点的同一个限制。
+        if attempt == 0:
+            time.sleep(_RETRY_BACKOFF)
     if last is not None:
         log.debug(
             '[doh] %s 查询 %s(%s) 两次均失败: %s: %s',
