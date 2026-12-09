@@ -129,7 +129,7 @@ ca / doh / ech / elevate / notice：无内部依赖
 - 文件日志创建失败（`OSError`，如目录只读/磁盘满）只记 debug，退化为纯控制台，不阻断启动。
 - `milestone(step, total, stage, **kv)` 固定输出 `[milestone] n/N 阶段: k=v`，双击路径 7 步、
   `start` 子命令 4 步（两套编号），`Select-String '启动里程碑'` 可串起整条启动链。
-- 每条进程启动首条 INFO 记录 `启动 v0.1.0（exe/源码，Python x.y.z）`；`config.log_snapshot(cfg)`
+- 每条进程启动首条 INFO 记录 `启动 vX.Y.Z（exe/源码，Python x.y.z）`；`config.log_snapshot(cfg)`
   把关键参数压成一行 DEBUG（TTL / 超时 / 探测数 / 端点 / 日志上限）。
   没有这两条，改过参数后旧日志无法说明当时的值，也分不清跑的是哪一版。
 - 停止路径也有里程碑：`stop()` 3 步（通知实例 → 等待退出 → 还原 hosts）；关窗路径 2 步
@@ -260,7 +260,7 @@ ca / doh / ech / elevate / notice：无内部依赖
 - 真正被用到的字段只有 `public_name`（外层伪装 SNI）与 `public_key`；
   `cipher_suites` / `kem` 仅用于打印。
 
-### 2.4 src/transport.py — 上游传输（3099 行，最大模块）
+### 2.4 src/transport.py — 上游传输（最大模块）
 
 **职责**：解析真实 IP、选最优 IP、建 TLS（带 ECH）、跑 HTTP/2 与 HTTP/1.1、维护会话池与学习记录。
 
@@ -405,6 +405,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | `[meta]` | meta API |
 | `[tls]` / `[doh]` / `[dns]` / `[warm]` / `[h2]` | TLS / DoH / 系统 DNS / 预热 / h2 |
 | `[idle]` | 长时间无访问后的重建（proxy 调用 transport/provider，只打 INFO） |
+| `[hosts]` | hosts 标记块异常（乱序 / 不完整清理、读取失败） |
 
 **命中类日志限频（2026-12-09）**：`[ech] 缓存命中`、`IP 缓存命中`、`[pool] … 直接复用` 三条
 每条请求都会命中一次，实测合计占日志 34%（约 3.5 行/秒）；当时 2MB 日志约 20 分钟即被轮转
@@ -474,8 +475,8 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
   END_STREAM 的 HEADERS 帧。
 - 请求体超过 `MAX_H2_BODY` 时丢弃流并 reset，但仍 ack 已收字节释放窗口。
 - 流式发送失败/超时/客户端断开时在 `finally` 里 reset 流（不能只发 END，否则浏览器会把
-  截断内容当完整响应）；`_send_body` 的 120s 发送超时目前只 return，不补 END_STREAM 也不
-  reset（流的最终状态依赖连接关闭，见 §4.1）。
+  截断内容当完整响应）；`_send_body` 的 120s 发送超时也会在 `state_lock` 内 reset 并唤醒写线程
+  （2026-12-09 起两条路径对称）。
 - 本地 h2 空闲读超时（`read_timeout=60s`）只 `continue` 等，不拆连接。
 - `serve()` 内部再 `instance.acquire()` 兜底，`main.py start` 不经过 toggle 也能挡住第二个实例。
 
@@ -572,18 +573,27 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 - 幂等：`apply` 先 `strip_block` 再写入，重复执行不叠加；写前去掉尾部空行，避免开关多次后空行累积。
 - 原子写：先写同目录 `hosts.linuxdo-tmp`，`flush` + `os.fsync` 后 `os.replace`。
   hosts 是先截断再写的，一旦中途崩溃/断电会导致整机 DNS 失效，`os.replace` 保证只有「旧」或「新」两种状态。
+- `os.replace` 失败重试 **3 次**（间隔 0.2s）：实测 12/8 两次 WinError 5 导致 hosts 残留近两小时；
+  仍失败则清理 tmp 并抛出，错误信息提示「可能被安全软件或其他程序占用」。
+- 读取失败（被锁 / ACL 异常）时 `apply`/`revert` **直接返回错误**，不当成「无旧块」覆写
+  （否则会丢掉用户原有内容）；`has_block` 降级为 False 并记 warning，`describe` 返回读取失败提示。
 - 编码用 `utf-8` + `surrogateescape` 往返，避免把本地代码页写的中文注释替换成 `�` 而永久损坏。
   非 Windows 平台走 `/etc/hosts`；Windows 路径取 `%SystemRoot%`，不硬编码 `C:\Windows`。
-- `revert` 只按 `BEGIN` 判断（`END` 可能被用户手工删掉），仍能把残留清干净。
+- `revert`：**任一标记存在**（BEGIN 或 END）即视为残留；`strip_block` 负责处理四种形态：
+  完整有序、乱序（END 在 BEGIN 前，删区间 [j, i]）、只剩 BEGIN（截掉其后）。
+  只剩 END 时无法安全区分用户内容，`strip_block` 保留原样，`revert` 检测到「无可清理内容」
+  时**不写文件**、直接报失败提示手工检查（不再谎报「没有记录」）。
 - `describe(verbose=False)` 只报条数：接管 49 个域名，全列会把 `status` 里更有用的字段淹掉；
   `hosts show` 传 `verbose=True`。
 
-**已知局限**（代码注释里已记录）：`current_block` 校验 `i < j`，但 `strip_block` 不校验；
-若用户手工把 BEGIN 改到 END 之后，`lines[:i] + lines[j+1:]` 区间重叠，结果是
-「块内内容重复一遍 + 两行标记都残留」（不丢内容但结构已坏）。如需加固，在 `strip_block` 里加 `i < j` 保护。
-`has_block()` 只查 BEGIN/END 是否存在，不校验顺序；`current_block()` 要求 `BEGIN < END`。
-乱序时 `has_block=True` 但 `current_block=[]`，toggle 会判 dirty 并走 stop/revert，
-进而触发 `strip_block` 的乱序路径。
+**标记块异常形态的处理（2026-12-09）**：
+
+- `has_block()`：BEGIN 或 END **任一**存在即 True（“痕迹”语义，用于 toggle 判 dirty）；
+- `current_block()`：只有两个标记都存在且 `BEGIN < END` 时才返回内容，否则 `[]`（“完整块”语义）；
+- `strip_block()`：完整块删 `[i, j]`；乱序删 `[j, i]`（含两个标记与夹在中间的原接管条目）；
+  只剩 `BEGIN` 时截掉其后全部（块总追加在末尾）；只剩 `END` 时保留原样，
+  由 `revert` 的写后复核报失败并提示手工检查（宁可漏删不误伤）；
+- 乱序/不完整的清理会打 `log.warning`，提醒 hosts 被人手工改过。
 
 ### 2.8 src/instance.py — 单实例与控制通道
 
@@ -594,7 +604,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 机制 | 解决的问题 | 实现 |
 | --- | --- | --- |
 | 命名互斥体 | 是否已有实例（无竞态） | `CreateMutexW('Local\\LinuxDoAcceleratorInstance')`，`GetLastError()==183` 即已存在；进程退出（含强杀）内核自动释放 |
-| 控制端口 + 令牌 | 让已有实例退出或置顶 | TCP `127.0.0.1:47823`，收 `stop <token>` / `focus <token>` |
+| 控制端口 + 令牌 | 让已有实例退出/置顶，并用于身份探测 | TCP `127.0.0.1:47823`：`ping <token>` → `pong`、`stop <token>` → `bye`、`focus <token>` → `ok` |
 
 **接口**：`acquire()` / `takeover(cfg)` / `is_running(cfg)` / `send_stop(cfg)` /
 `request_focus(cfg)` / `serve_control(cfg, on_stop)` / `control_port(cfg)` / `cleanup_files()`。
@@ -609,17 +619,17 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
   不是提权操作，危害有限，换来少一个磁盘文件。
 - 必须同时匹配指令名与令牌才执行，防止本机其它程序误发。
 - `send_stop` 必须等到对端回 `bye` 才算受理（端口可能被别的程序占着，或对端卡住）。
-- `takeover` 在旧实例可能仍在启动中时，先轮询 10×0.2s 等控制端口就绪，再发 stop，
-  然后最多等 5s（50×0.1s）确认旧实例退出，最后再 `acquire()` 确认接管。
+- `is_running` 发 `ping <token>` 并等 `pong`，不再只看「端口能连上」：47823 被其它程序
+  占用时不会被误判成「加速器在运行」（旧版本实例不支持 ping，升级后会被判为未运行）。
+- `takeover` 在旧实例可能仍在启动中时，用**时间预算 2s** 等控制端口就绪（`is_running` 带 1s
+  握手超时，固定次数会被放大），再发 stop，然后最多等 5s 确认旧实例退出，最后再 `acquire()`。
 - `_focus_console`：先 `ShowWindow(SW_RESTORE)`（对最小化窗口几乎必定成功），
   再尝试 `SetForegroundWindow`（可能被前台锁定拒绝）；被拒仍返回 True，因为窗口已回屏幕。
 - 控制端口监听设 `SO_REUSEADDR`，避免上一实例刚退出的 TIME_WAIT 导致快速重启 bind 失败。
 - 控制线程 `daemon=True`，不阻止进程退出。
 
-**已知不一致（待处理，见 §4）**：模块开头 docstring 写「固定端口被占则退到随机端口并把实际端口写入
-`control.port` 文件」，`control_port()` 的注释却写「不再回退」，而 `serve_control()` 里仍保留了
-回退到 `bind(('127.0.0.1', 0))` 的分支、且**不落盘**——这种实例无法被 `--stop` 停止，
-双击时也只会尝试置顶一个连不上的端口。三处描述需统一。
+**已统一（2026-12-09）**：模块 docstring 已改为「端口不再落盘；固定端口被占时退到随机端口，
+此时外部无法得知，只能关窗口 / 任务管理器结束」，与 `serve_control()` 的回退分支一致。
 
 ### 2.9 src/elevate.py — 管理员检测与自我提权
 
@@ -672,7 +682,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 
 **职责**：无参数运行时的决策与主流程（开启 / 停止 / 卸载 / 状态）。
 
-**不保存开关状态，只观察真实环境**：`instance.is_running()`（控制端口能否连上）+ `hosts.has_block()`。
+**不保存开关状态，只观察真实环境**：`instance.is_running()`（`ping`/`pong` 握手）+ `hosts.has_block()`。
 好处：即使上次被任务管理器强杀，再双击也能自动恢复干净。
 
 | 条件 | 动作 |
@@ -692,11 +702,14 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
   先用 `wait_home_warmed(5s)` 等默认首页预热。
 - `proxy.serve(on_close=_cleanup)`：点窗口 X 时靠它同步还原 hosts。
 - 端口占用（WinError 10013 / errno 13/98）给出「Steam++ / Watt Toolkit」的具名提示。
+- 失败提示按原因分类：`hosts` 权限不足 → 提示提权；被占用/残留 → 提示关闭安全软件或手工检查
+  （避免让用户反复 UAC 却解决不了问题）。
 - 控制通道 stop 用 `os._exit(0)` 硬退出：先 `_cleanup()` 再退出，保证清理恰好执行一次。
-- `serve_control` 失败时直接报错返回，**不会还原第 5 步已写入的 hosts**（见 §4.1）。
+- `serve_control` 失败时先 `_cleanup()` 还原第 5 步已写入的 hosts，再报错返回。
 - 打开浏览器三级降级：`os.startfile` → `webbrowser.open` → 控制台警告手动访问。
 
-**`stop()`**：3 步里程碑（通知实例 → 等待退出 → 还原 hosts）：`send_stop` → 轮询 50×0.1s（最多 5s）等对端退出 → hosts 仍有块则兜底还原
+**`stop()`**：3 步里程碑（通知实例 → 等待退出 → 还原 hosts）：`send_stop` → 时间预算 5s 等对端退出
+（`is_running` 带 1s 握手超时，不能用固定次数）→ hosts 仍有块则兜底还原
 （需要管理员时自我提权）→ 若实例仍在跑则 `warn`「设置已恢复，但后台程序仍在运行」。
 
 **`uninstall()`**：先提权 → `stop(quiet=True)`（不检查返回值，证书必须删）→ `ca.uninstall_ca`。
@@ -704,7 +717,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 **`_tail_and_wait()`**：开发场景下提权子进程的 stdout 回不到当前终端，父进程 tail 日志文件：
 - 二进制读 + 按 `b'\n'` 切分（文本模式的 `tell()` 不等于字节偏移，多字节字符可能跨缓冲破损）；
 - 只输出完整行；日志轮转（`tell() > size`）时重读；
-- 每 1s 探测一次存活（探测要建 TCP，日志刷屏时每圈都探会拖垮 CPU）；
+- 每 1s 最多探测一次存活（`is_running` 带 1s 握手超时，实际约 1~3s；探测要建 TCP，日志刷屏时每圈都探会拖垮 CPU）；
   就绪过又连续 2s 连不上 → 结束；从未就绪且超过 30s → 视为启动失败；
 - Ctrl+C 或终端关闭 → `send_stop`，不留孤儿实例。
 
@@ -726,15 +739,15 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 
 **全局流程（`_run`）**
 
-1. `setup_logging(verbose)` → `config.cleanup_stale_mei()`（清 onefile 残留）
+1. `setup_logging(verbose)` → 打首条 INFO `启动 vX.Y.Z（exe/源码，Python x.y.z）` → `config.cleanup_stale_mei()`（清 onefile 残留）
 2. `--quiet` → `notice.set_quiet()`（提权子进程）
 3. `notice.has_console()` 为真 → `disable_popups()`：有控制台就绝不弹窗抢焦点
 4. 有子命令走 `a.func(a)`；否则 `toggle`（`--uninstall` / `--stop` / `--status` / 默认开关）
 
 - 全局 `-v/--verbose` 把控制台日志降到 DEBUG，所有子命令与双击模式可用。
 - `fetch` 容忍省略协议（自动补 `https://`）；非 https 打印提示并返回 2。
-- `resolve` 不传域名时 `a.domains` 为空，命令无任何输出；help 文案「默认全部接管域名」
-  与实现不符（`ech` 才有默认全部的行为）。
+- `hosts on/off` 失败时只在原因含「权限」才提示提权；被占用/残留时提权没用（避免误导）。
+- `resolve` 不传域名时诊断全部 `proxy_domains`（开头先提示数量；49 个域名串行查询较慢）。
 - `--status`（toggle）只给 5 行摘要/弹窗；`status` 子命令输出完整配置与环境。
 
 **中文界面**
@@ -782,6 +795,7 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | TCP / TLS 超时拆分 | 1.5s / 3.0s | 失败候选多数卡在 TCP 建连（实测中位 215ms、P99 1.3s）；TLS 有 3.3% 的成功握手需 >1.5s（最大 6.6s），合并成一个值会误杀慢但可用的 IP |
 | 超时不重试 | 只重试连接类错误 | Discourse 长轮询故意挂 60s，重试 3 次就是 180s |
 | 日志「不丢比文件小重要」 | 轮转失败继续写 | 文件会超 5MB；否则 Windows 上任何一个外部句柄都会让日志静默停掉 |
+| 版本号单一来源 | `pyproject.toml`；源码读 pyproject、exe 读版本资源 | 避免三处手动同步；打包时 spec 写 `version_info.txt` |
 
 ---
 
@@ -791,49 +805,43 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 
 ### 4.1 文档与实现不一致
 
-1. **instance 三处描述冲突**：模块 docstring 说「固定端口被占就回退随机端口并写入 `control.port`」，
-   `control_port()` 注释说「不再回退」，`serve_control()` 实际仍回退到随机端口且**不落盘**。
-   后果：回退后的实例既不能被 `--stop` 停止（`send_stop` 只会连 47823），
-   双击时也只能去置顶一个连不上的端口。三处描述与行为需向一个方向对齐。
-2. **`is_running()` 不验证对端身份**：只判断能否 TCP 连上 47823。若该端口被其它程序占用，
-   会被误判为「加速器正在运行」，双击时于是不启动而只尝试置顶（目标无效则静默退出）。
-3. **已删除的文件仍被提及**：`cli.cmd_start` 与 `proxy.serve` / `toggle._cleanup` 的注释仍说「删除 control.token /
-   control.port」；`instance.cleanup_files()` 已是空实现。
-4. **`proxy.py` 预热注释过期**：仍写「每域名并发探测 5 个候选、7 × 5 = 35 条 TLS」，
-   实际 `probe_top_n=15`、预热并发 3（最多 3 × 15 = 45 条）；注释待更新。
-5. **`config.py` 的 raw 相关注释互相矛盾**：`proxy_domains` 上方仍写「raw 既无 ECH、
-   SNI 又被封，直连必失败」，而 `raw_direct_first` 的注释记录实测「明文 SNI 能握手、
-   能拿 200，真正问题是吞吐（~90KB/s vs 镜像 ~443KB/s）」；以 `raw_direct_first` 为准，
-   前者待更新。
+1. ~~**instance 三处描述冲突**~~（已修复 2026-12-09）：模块 docstring 已改为「端口不再落盘；固定端口被占时退到随机端口，此时外部无法得知，只能关窗口 / 任务管理器结束」，与 `serve_control()` 一致；行为取舍已在 docstring 说明。
+2. ~~**`is_running()` 不验证对端身份**~~（已修复 2026-12-09）：改为发送 `ping <token>` 并等 `pong`；
+   端口被其它程序占用（不应答/应答错）时判为未运行。旧版本实例（无 ping）升级后会被判为未运行，
+   双击会遇端口冲突——一次性升级代价。
+3. ~~**已删除的文件仍被提及**~~（已修复 2026-12-09）：`cli.cmd_start`、`proxy.serve` 的注释已改为「历史 control.token / control.port 已不落盘」；`instance` 里保留的两处是历史说明，刻意保留。
+4. ~~**`proxy.py` 预热注释过期**~~（已修复 2026-12-09）：已改为「每域名并发探测 `probe_top_n`（当前 15）个候选，3 × 15 = 45 条 TLS」。
+5. ~~**`config.py` 的 raw 相关注释互相矛盾**~~（已修复 2026-12-09）：已与 `raw_direct_first` 的实测结论对齐（明文 SNI 能通，瓶颈是吞吐；默认镜像优先、直连兜底）。
 6. ~~**DoH 查询失败被当成「无 ECH」**~~（已修复 2026-12-06）：`doh.https_record` 不再吞异常，
    失败会抛给 `EchProvider`，不再写否定缓存，并且才会触发第③级备用域名回退。详见 §2.1 / §6。
-7. **`serve_control` 失败不还原 hosts**：`toggle.start` 第 5 步 `hosts.apply` 成功后，
-   第 6 步控制端口失败直接报错返回，没有走 `_cleanup()`；此时域名指向本机但 443 无监听。
-8. **`_send_body` 超时后流悬挂**：120s 发送超时只 `return`，不补 END_STREAM 也不 reset，
-   流的最终状态依赖连接关闭；流式路径 `_send_stream` 有 `finally` 保证 reset，两条路径不对称。
-9. **`has_block` 与 `current_block` 判据不一致**：前者只查标记存在，后者要求 BEGIN 在 END 前；
-   乱序时 toggle 会判 dirty 并触发 `strip_block` 的已知乱序路径。
-10. **`resolve` 不传域名零输出**：help 写「默认全部接管域名」，实现直接遍历空列表返回 0。
+7. ~~**`serve_control` 失败不还原 hosts**~~（已修复 2026-12-09）：第 6 步失败时先调 `_cleanup()`
+   还原 hosts、再报错返回；证书保留（下次启动复用，避免重复 UAC）。
+8. ~~**`_send_body` 超时后流悬挂**~~（已修复 2026-12-09）：超时改为在 `state_lock` 内
+   `reset_stream` + `_queue_locked()`，与流式路径 `_send_stream` 的 `finally` 对称。
+9. ~~**`has_block` 与 `current_block` 判据不一致**~~（已修复 2026-12-09）：语义已明确区分——
+   `has_block` 是「痕迹」（任一标记即 True），`current_block` 是「完整块」（要求有序）；
+   `strip_block` 能处理完整/乱序/不完整三种形态，`revert` 写后复核。
+10. ~~**`resolve` 不传域名零输出**~~（已修复 2026-12-09）：不传时诊断全部 `proxy_domains`，
+    并在开头提示数量（49 个域名串行查询，耗时较长）。
 
 ### 4.2 工程与交付
 
 11. **零自动化测试 / 无 CI**：`doh` 报文解析、`ech` 配置解析、`config.matches`、`hosts` 标记块、
    `proxy._rewrite_mirror` 全是纯逻辑，目前只能手工回归。
 12. **ruff 未入 dev 依赖**：`pyproject.toml` 已配 `select` / `line-length`，但只能用 `uvx` 跑，容易被跳过。
-13. **dist 产物落后源码**：`dist/LinuxDo加速器.exe` 构建于 07:52，而 `src/transport.py` 改到 08:02。
-14. **`plan.md` 未纳入 git 跟踪**（`git status` 显示 `?? plan.md`）。
-15. **提交信息无信息量**：`git log` 全是「更新」，回溯意图只能读 diff 与注释。
+13. **提交信息无信息量**：`git log` 全是「更新」，回溯意图只能读 diff 与注释。
 
 ### 4.3 已知功能局限（代码注释已声明）
 
-16. `raw` 镜像重写在**分支名含 `/`** 时无法正确解析（raw URL 本身有歧义，如 `feature/xxx`）。
-17. `hosts.strip_block` 不校验 `BEGIN` 在 `END` 之前：手工改乱顺序时会把块内内容重复一遍（不丢内容但结构坏）。
-18. `_request_oneshot`（非 443 端口）**不支持流式**，`stream=True` 拿到的迭代器会立即失效。
-19. 默认策略下 `raw` 走镜像，私有 token 链接强制直连（刻意牺牲镜像速度换凭据安全）。
+14. `raw` 镜像重写在**分支名含 `/`** 时无法正确解析（raw URL 本身有歧义，如 `feature/xxx`）。
+15. ~~`hosts.strip_block` 不校验 `BEGIN` 在 `END` 之前~~（已修复 2026-12-09）：乱序时删 `[j, i]` 区间，
+    不再产生「内容重复 + 标记残留」。
+16. `_request_oneshot`（非 443 端口）**不支持流式**，`stream=True` 拿到的迭代器会立即失效。
+17. 默认策略下 `raw` 走镜像，私有 token 链接强制直连（刻意牺牲镜像速度换凭据安全）。
 
 ### 4.4 环境依赖（程序侧未主动检测）
 
-20. 443 被 Steam++ / Watt Toolkit 占用、浏览器开启「安全 DNS」绕过 hosts、Firefox 需手动导入 CA——
+18. 443 被 Steam++ / Watt Toolkit 占用、浏览器开启「安全 DNS」绕过 hosts、Firefox 需手动导入 CA——
     目前只在 README 与启动日志提示。
 
 ---
@@ -842,10 +850,10 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 
 ### P0 先把文档与事实对齐，再动代码
 
-- [ ] 逐条修正 §4.1 列出的不一致：instance 端口策略三处统一、`is_running` 身份校验、
-  已删除文件注释、`proxy.py` 预热注释、`config.py` raw 注释、DoH 否定缓存、
-  `serve_control` 残留 hosts、`_send_body` 超时、`has_block` 判据、`resolve` 默认域名。
-- [ ] `git ls-files` 确认 `AGENTS.md` / `plan.md` 纳入跟踪。
+- [x] 修正 §4.1 中已完成的 11 项（2026-12-06 ~ 12-09）：instance 端口策略、`is_running`
+  身份校验、已删除文件注释、预热注释、raw 注释、DoH 否定缓存、`serve_control` 回滚 hosts、
+  `_send_body` 超时、`resolve` 默认域名、`has_block` 判据与乱序清理。
+- [x] `git ls-files` 确认 `agents.md` / `plan.md` 已纳入跟踪（仓库记录名为小写 `agents.md`，Windows 上即 `AGENTS.md`）。
 - [ ] `ruff` 加入 `[dependency-groups].dev`，使 `uv run ruff check .` 可离线执行。
 - **验收**：`grep -rn 'control.token\|control.port' src/ README.md` 命中只剩说明性文字；
   `uv run ruff check .` 无错误；`git status` 干净。
@@ -899,3 +907,6 @@ h2 超限时会 reset 流并继续 ack 窗口，避免同一连接上的其他�
 | 2026-12-09 | 修复 idcflare.com 一次 10s 冷却（69 个资源失败）：学习失败/解析失败/进冷却时不再清空 `_ip_cache`；DoH 重试前 0.2s 退避；三条命中类日志改 60s 限频 | 本文件 §2.2/§2.4；`doh.py` / `config.py` / `transport.py` |
 | 2026-12-09 | 日志可诊断性：轮转 2MB×3 → 5MB×5；启动记录版本/构建方式；新增配置快照；停止/关窗路径补里程碑 | 本文件 §2.1/§2.5/§2.11/§2.12；`config.py` / `cli.py` / `toggle.py` / `proxy.py` |
 | 2026-12-09 | 版本号收敛为 `pyproject.toml` 单一来源：`config.app_version()`（源码读 pyproject、exe 读版本资源）+ spec 打包时同步 `version_info.txt` | 本文件 §2.1 / §5；`config.py` / `cli.py` / `LinuxDo加速器.spec` |
+| 2026-12-09 | `hosts` 标记块异常形态修复：`has_block` 改为「任一标记」、`strip_block` 支持乱序/不完整清理、`revert` 写后复核 | 本文件 §2.7 / §4；`hosts.py` |
+| 2026-12-09 | 失败提示按原因分类（权限 / 占用 / 手工残留）；`revert` 「无可清理内容」不写文件直接报失败；`resolve` 提示可 Ctrl+C；`_tail_and_wait` 探测间隔注释修正 | 本文件 §2.11 / §2.12；`hosts.py` / `toggle.py` / `cli.py` |
+| 2026-12-09 | 4 条缺口修复：`is_running` 改 ping/pong 身份校验、`serve_control` 失败回滚 hosts、`_send_body` 超时 reset、`resolve` 默认全部；`hosts` 原子写重试 3 次、读取失败不覆写 | 本文件 §2.5/§2.7/§2.8/§2.11/§2.12；`hosts.py` / `instance.py` / `proxy.py` / `toggle.py` / `cli.py` |

@@ -111,7 +111,7 @@ uvx ruff check .
 | 命令 | 用途 |
 | --- | --- |
 | `fetch <url>` | 不经浏览器直接验证隧道；退出码 0 = 2xx/3xx |
-| `resolve [域名...]` | 分层诊断：DoH 解析 → ECH 配置 → 握手 |
+| `resolve [域名...]` | 分层诊断：DoH 解析 → ECH 配置 → 握手；不填域名则诊断全部接管域名 |
 | `ech [域名...]` | 查看 ECH 缓存来源与配置摘要 |
 | `ca --install` | 生成并安装根 CA，打印 SHA-256 指纹 |
 | `hosts on/off/show` | 写入 / 移除 / 查看 hosts 标记块 |
@@ -121,16 +121,20 @@ uvx ruff check .
 
 > `--status` 是双击模式的 5 行摘要（无控制台时弹窗）；`status` 子命令输出完整配置与环境。
 
-控制台会实时打印每个请求：
+控制台会按「域名族」打印接管范围，并实时打印每个请求：
 
 ```text
-14:23:08  接管域名：linux.do, connect.linux.do, ...（配置里的全部域名，含常用子域）..., githubassets.com
-14:23:08  正在监听：127.211.73.84:443
+14:23:08  接管域名（8 个域名族）：
+14:23:08    linux.do 及 12 个子域
+14:23:08    idcflare.com 及 1 个子域
+14:23:08    github.com 及 12 个子域
 14:23:08  已就绪，现在可以访问 https://linux.do
 14:23:11  [200] GET  /                        0.43s   503.0 KB
 14:23:12  [404] GET  /favicon.ico             0.21s     1.2 KB
 14:23:15  [ERR] GET  /api/foo                        -         -  连接超时（linux.do）
 ```
+
+（「正在监听 127.211.73.84:443」是 DEBUG 行，只在 `-v` 或日志文件里出现。）
 
 行末数字是响应总大小；上游用 chunked 传输（如长轮询）时先显示 `0 B`，传输结束后
 补一行 `↳ 实际传输 …` 给出真实字节数。
@@ -158,7 +162,7 @@ uvx ruff check .
 | 内容 | 位置 |
 | --- | --- |
 | 根 CA、服务器证书 | `%LOCALAPPDATA%\linuxdo-accelerator\certs\` |
-| 日志（2MB × 3 份轮转） | `%TEMP%\linuxdo-accelerator\logs\` |
+| 日志（5MB × 5 份轮转） | `%TEMP%\linuxdo-accelerator\logs\` |
 
 **配置与 ECH 缓存全部保存在内存，不落盘**（没有 `config.json` / `ech-cache.json`）。
 `exe` 旁边不会生成任何文件，放在任何目录都行。

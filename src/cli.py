@@ -82,7 +82,14 @@ def cmd_fetch(a: argparse.Namespace) -> int:
 def cmd_resolve(a: argparse.Namespace) -> int:
     '''诊断 DNS：查 HTTPS 记录（TYPE 65）并打印其中的 ECHConfigList。'''
     cfg = _cfg()
-    for host in a.domains:
+    # help 承诺「不传则诊断全部接管域名」；49 个域名串行查询会比较慢，先提示。
+    targets = a.domains or cfg.proxy_domains
+    if not a.domains:
+        print(
+            f'未指定域名，诊断全部 {len(targets)} 个接管域名'
+            '（串行查询，可能需要数十秒；可按 Ctrl+C 中断）'
+        )
+    for host in targets:
         print(f'== {host}')
         try:
             rec = doh.https_record(host, cfg.endpoints_for(host))
@@ -140,11 +147,16 @@ def cmd_hosts(a: argparse.Namespace) -> int:
     cfg = _cfg()
     if a.action == 'on':
         ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
-        print(msg if ok else f'{msg}\n{hosts.hint_elevate()}')
+        print(msg)
+        # ★ 只在「权限不足」时建议提权：被占用/手工残留时提权解决不了，会误导用户反复 UAC。
+        if not ok and '权限' in msg:
+            print(hosts.hint_elevate())
         return 0 if ok else 1
     if a.action == 'off':
         ok, msg = hosts.revert()
-        print(msg if ok else f'{msg}\n{hosts.hint_elevate()}')
+        print(msg)
+        if not ok and '权限' in msg:
+            print(hosts.hint_elevate())
         return 0 if ok else 1
     # `hosts show` 本身就是要看明细列表，这里展开全部
     print(hosts.describe(verbose=True))
@@ -182,7 +194,7 @@ def cmd_start(a: argparse.Namespace) -> int:
     # ★ 必须建立控制通道。
     # 否则这个实例会变成一个“占了互斥体、却没人能停掉”的僵尸。
     # 命令行模式不改 hosts，所以退出时不需要还原 hosts；
-    # 但要删掉控制通道的临时文件（control.token / control.port）。
+    # cleanup_files 保留为幂等空实现（历史 control.token / control.port 已不落盘）。
     # ★ 这里必须显式调，不能靠 proxy.serve 的 finally：
     #   os._exit 会直接结束进程，跳过所有 finally。
     def _on_stop() -> None:

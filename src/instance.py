@@ -35,9 +35,9 @@ r'''单实例保证 + 控制通道 —— 确保同一时间只有一个加速�
 优先用配置里的固定端口（47823）；如果它被别的软件占用，
 就退而让系统分配一个空闲端口。
 
-无论用哪个，都会把**实际端口**写进 control.port 文件。
-否则"停止已有实例"就找不到入口——这正是之前的一个真实缺陷：
-命令行启动的实例压根没建控制通道，变成了只能强杀的僵尸。
+★ 端口**不再落盘**（历史上写过 control.port）：固定端口被占时退到随机端口，
+  此时外部无法得知该端口，这个实例只能靠关窗口 / 任务管理器结束。
+  这是刻意的取舍——相比多一个磁盘文件，宁可接受「极小概率下无法被主动停止」。
 '''
 
 from __future__ import annotations
@@ -161,11 +161,20 @@ def control_port(cfg: config.Config) -> int:
 
 
 def is_running(cfg: config.Config) -> bool:
-    '''能否连上控制端口——能连上说明常驻实例还活着。'''
+    '''当前是否已有实例在跑。
+
+    ★ 不只判断「端口能连上」：47823 可能被其它程序占用，误判会让双击变成
+      「只尝试置顶一个不存在的窗口」。这里发 `ping <token>` 并等 `pong`，
+      只有知道令牌算法并正确应答的（即本程序）才算运行中。
+    '''
+    token = _derive_token()
     try:
-        with socket.create_connection(('127.0.0.1', control_port(cfg)), timeout=1):
-            return True
-    except OSError:
+        with socket.create_connection(('127.0.0.1', control_port(cfg)), timeout=1) as s:
+            s.sendall(f'ping {token}\n'.encode())
+            s.settimeout(1)
+            return b'pong' in s.recv(64)
+    except OSError as e:
+        log.debug('[instance] 探测控制端口失败: %s', e)
         return False
 
 
@@ -298,6 +307,10 @@ def serve_control(cfg: config.Config, on_stop):
                 parts = line.split(' ', 1)
                 # 必须同时匹配指令和令牌：防止别的程序误发指令把加速器关掉
                 if len(parts) == 2 and parts[1] == token:
+                    if parts[0] == 'ping':
+                        # is_running 的身份校验：只有本程序知道这个令牌。
+                        conn.sendall(b'pong\n')
+                        continue
                     if parts[0] == 'stop':
                         conn.sendall(b'bye\n')
                         log.info('收到停止指令，正在还原…')
@@ -342,19 +355,26 @@ def takeover(cfg: config.Config) -> bool:
 
     log.info('检测到已有实例在运行，正在停止它…')
 
-    # ★ 旧实例可能还在启动中（互斥体已占但 control.port 还没写）。
+    # ★ 旧实例可能还在启动中（互斥体已占但控制端口还没就绪）。
     # 这时 is_running() 是 False，直接跳过停止会误判成「无法让它退出」。
-    # 给它几秒时间把控制通道就绪，或者自己退出。
-    for _ in range(10):
-        if is_running(cfg):
+    # 用时间预算而不是固定次数：is_running() 现在带 1s 握手超时，
+    # 固定 10 次最多会拖成 10s。
+    deadline = time.time() + 2.0
+    ready = False
+    while time.time() < deadline:
+        ready = is_running(cfg)
+        if ready:
             break
         time.sleep(0.2)
 
-    if is_running(cfg):
+    # 复用循环里的结果，避免再付一次 1~2s 的握手超时。
+    if ready:
         if not send_stop(cfg):
             log.warning('停止指令未得到回应，仍在等待旧实例退出…')
-        # 最多等 5 秒让旧实例自己还原 hosts 并退出
-        for _ in range(50):
+        # 最多等 5 秒让旧实例自己还原 hosts 并退出。
+        # ★ 同样用时间预算：is_running() 带 1s 握手超时，固定 50 次最多会拖成 50s。
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
             if not is_running(cfg):
                 break
             time.sleep(0.1)

@@ -1033,7 +1033,14 @@ def _serve_h2(tls: ssl.SSLSocket, cfg: config.Config, provider: config.EchProvid
                 window_event.clear()
 
             if time.time() > deadline:
-                log.debug('[proxy] 发送响应体超时 stream=%s（已发 %d/%d）', stream_id, pos, total)
+                log.debug('[proxy] 发送响应体超时 stream=%s（已发 %d/%d），重置该流', stream_id, pos, total)
+                with state_lock:
+                    if not closing.is_set():
+                        try:
+                            conn.reset_stream(stream_id)
+                            _queue_locked()
+                        except (h2.exceptions.H2Error, KeyError):
+                            pass
                 return
             window_event.wait(timeout=30)
 
@@ -1442,8 +1449,8 @@ _WARM_HOSTS = (
     #     异步执行不阻塞渲染，预热它只会拖慢启动。
 )
 
-# 预热并发上限。不能全放：每个域名内部还会并发探测 5 个候选，
-# 7 × 5 = 35 条 TLS 同时建连容易被对端限流。
+# 预热并发上限。不能全放：每个域名内部还会并发探测 `probe_top_n`（当前 15）个候选，
+# 3 × 15 = 45 条 TLS 同时建连容易被对端限流。
 _WARM_CONCURRENCY = 3
 
 # ★ 浏览器启动时默认打开的首页。它的预热**同步等握手完成**后才放行
@@ -1667,7 +1674,7 @@ def serve(
         log.info('收到 Ctrl+C，停止代理')
     finally:
         srv.close()
-        # 兵底：清理控制通道的临时文件（control.token / control.port）。
-        # 正常情况下 handler 里的 on_close 已清过（幂等）；这里覆盖
-        # 「serve 因其他原因返回」的情况，避免留下指向已死实例的文件。
+        # 兵底：清控制通道（历史 control.token / control.port 已不落盘，
+        # cleanup_files 现为空实现）。正常情况下 handler 里的 on_close
+        # 已清过（幂等）；这里覆盖「serve 因其他原因返回」的情况。
         instance.cleanup_files()

@@ -26,14 +26,14 @@ ECH 加密的 ClientHello 发出去。**不是通用代理，只处理 `proxy_do
 main.py                 入口：把 src/ 挂到 sys.path 后调用 cli.main()
 pyproject.toml          依赖与 ruff 配置（line-length = 100）
 LinuxDo加速器.spec      PyInstaller 打包配置（--onefile --windowed）
-version_info.txt        exe 版本资源（当前 0.1.0）
+version_info.txt        exe 版本资源（版本随 pyproject.toml 同步，不手改）
 pyrightconfig.json      extraPaths = src
 src/                    平铺模块，不是包（无相对导入、无 __init__.py）
 ```
 
 | 模块 | 职责 | 实际依赖（import） |
 | --- | --- | --- |
-| `src/cli.py` | 参数解析与子命令分发（`fetch / resolve / ech / ca / hosts / start / status`） | → ca、config、doh、ech、hosts、notice、transport、toggle（函数内延迟导入） |
+| `src/cli.py` | 参数解析与子命令分发（`fetch / resolve / ech / ca / hosts / start / status`） | → ca、config、doh、ech、hosts、notice、transport；toggle（`_run` 内）、instance/proxy（`cmd_start` 内）延迟导入 |
 | `src/toggle.py` | 双击开关的编排：开启 = 装证书 + 改 hosts + 起代理；关闭 = 还原 | → ca、config、elevate、hosts、instance、notice、proxy |
 | `src/proxy.py` | 本地 TLS 终结代理：收浏览器请求，决定走上游直连 / ECH / 镜像重写 | → ca、config、instance、transport |
 | `src/transport.py` | 上游传输层：DoH 解析候选 IP、测速与两轮探测、TLS（utls）、HTTP/1.1 与 HTTP/2、连接池 | → doh、config |
@@ -73,8 +73,8 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 `LinuxDo加速器.spec` 自动同步，**不要手改**；源码与 exe 都通过 `config.app_version()`
 读版本，日志首行 `启动 vX.Y.Z` 可直接核对。
 
-1. **不新增本地文件**：除 `%LOCALAPPDATA%\linuxdo-accelerator\` 下的证书与
-   `%TEMP%\linuxdo-accelerator\logs\` 下的日志外，程序不得写任何文件。
+1. **不新增本地文件**：除 `%LOCALAPPDATA%\linuxdo-accelerator\` 下的证书（含
+   `.server-domains` 域名指纹）与 `%TEMP%\linuxdo-accelerator\logs\` 下的日志外，程序不得写任何文件。
    `hosts.py` 原子写所需的同目录瞬时临时文件 `hosts.linuxdo-tmp` 除外
    （`os.replace` 后即消失）。配置全部内置在 `Config` 默认值里，没有
    config.json / ech-cache.json（历史上落过盘，已刻意改回纯内存）。
@@ -85,8 +85,9 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 4. **中文注释讲原因**：本项目的注释解释「为什么这样取值 / 为什么不能用另一种
    做法」并附实测数据。新增逻辑要延续这个风格，只写「做了什么」的注释没有价值。
 5. **代码风格**：单引号、`from __future__ import annotations`、行宽 100、
-   函数与变量 `snake_case`；日志用模块级 `log = logging.getLogger(__name__)`，
-   不用 `print`。
+   函数与变量 `snake_case`；日志用模块级 `log = logging.getLogger(__name__)`。
+   `print` 只允许出现在 `cli.py` 的命令结果输出（以及 `toggle.show_status` 的文本），
+   代理 / 传输 / 存储代码一律用 `log`。
 6. **不许假设控制台存在**：打包为 `--windowed` 后 `sys.stdout/stderr` 是 `None`，
    用户可见反馈走 `notice` 与日志。
 7. **Windows 专有调用要兜底**：`ctypes`、`certutil`、hosts 路径等失败不能让进程
@@ -116,7 +117,8 @@ uv run pyinstaller --noconfirm --clean "LinuxDo加速器.spec"   # 打包到 dis
 
 1. `uv sync` 后 `python main.py --help`、`python main.py status` 正常输出。
 2. `python main.py resolve linux.do` 能拿到 IP 与 ECH 配置（无网络环境说明原因）。
-3. `python main.py start` 后 `fetch https://linux.do/` 返回 200，控制台日志有请求行。
+3. `python main.py start` 后 `fetch https://linux.do/` 返回 200（偶发 403 是 Cloudflare
+   对无 cookie 请求的挑战，重试即可），控制台日志有请求行。
 4. 打包后双击 exe：只弹一个控制台窗口、不要求二次 UAC、就绪后打开浏览器；
    关闭窗口后 hosts 标记块已消失、443 端口已释放。
 5. `--uninstall` 后系统信任库无 `LinuxDo Accelerator Local CA`。

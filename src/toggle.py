@@ -144,8 +144,9 @@ def _tail_and_wait(cfg: config.Config, start_offset: int = 0) -> int:
         while True:
             now = time.time()
 
-            # ── 子进程存活判定（降频到 1 秒一次）──
-            # ★ 必须降频：探测要建一条 TCP 连接，而读循环在日志刷屏时
+            # ── 子进程存活判定（每 1 秒最多探测一次）──
+            # ★ is_running 带 1s 握手超时，实际间隔约 1~3s；
+            #   必须降频：探测要建一条 TCP 连接，而读循环在日志刷屏时
             #   一秒能转几千圈，每圈都探一次会把控制端口和 CPU 一起拖垮。
             if now - last_probe >= PROBE_INTERVAL:
                 last_probe = now
@@ -261,11 +262,14 @@ def start(cfg: config.Config) -> int:
 
     ok, msg = hosts.apply(cfg.proxy_domains, cfg.hosts_target)
     if not ok:
-        # msg 是底层原因（如“需要管理员权限”），对用户太术语，换成能操作的提示
+        # msg 是底层原因（权限 / 被占用 / 残留），按原因换成用户能操作的提示。
         config.milestone(5, 7, 'hosts', ok=False,
                          domains=len(cfg.proxy_domains), reason=msg)
         log.debug('[start] 接管域名失败：%s', msg)
-        notice.error('无法完成设置，请以管理员身份运行后重试。')
+        if '权限' in msg:
+            notice.error('无法完成设置，请以管理员身份运行后重试。')
+        else:
+            notice.error('无法写入 hosts 文件。\n\n请关闭安全软件或占用 hosts 的编辑器后重试。')
         return 1
     config.milestone(5, 7, 'hosts', ok=True,
                      domains=len(cfg.proxy_domains), target=cfg.hosts_target)
@@ -287,6 +291,8 @@ def start(cfg: config.Config) -> int:
     ctrl = instance.serve_control(cfg, on_stop)
     if ctrl is None:
         config.milestone(6, 7, '控制端口', ok=False)
+        # ★ 第 5 步已经改过 hosts：必须回滚，否则域名指向本机、443 却没监听。
+        _cleanup()
         # 没有控制通道就无法被“下次双击”停掉，会变成一个只能靠任务管理器
         # 结束的僵尸实例——宁可本次不启动。
         notice.error(
@@ -367,13 +373,18 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
     if running:
         stopped = instance.send_stop(cfg)
         # 等常驻进程真正退出（它会自己还原 hosts）。
-        # 50 × 0.1s = 最多等 5 秒：足够它走完 cleanup，又不至于让用户干等。
-        for _ in range(50):
-            if not instance.is_running(cfg):
+        # ★ 用时间预算而不是固定次数：is_running() 带 1s 握手超时，
+        #   固定 50 次最多会拖成 50s；这里保证最多等 5 秒。
+        deadline = time.time() + 5.0
+        alive = True
+        while time.time() < deadline:
+            alive = instance.is_running(cfg)
+            if not alive:
                 break
             time.sleep(0.1)
-    config.milestone(2, 3, '停止：等实例退出', stopped=stopped,
-                     alive=instance.is_running(cfg))
+    else:
+        alive = False
+    config.milestone(2, 3, '停止：等实例退出', stopped=stopped, alive=alive)
 
     if hosts.has_block():
         # 常驻进程没能自己清理（崩溃残留），需要管理员权限兜底
@@ -389,7 +400,12 @@ def stop(cfg: config.Config, need_admin: bool = False, quiet: bool = False) -> i
             # ★ 同 _cleanup：控制台不暴露路径 / WinError
             log.error('恢复网络设置失败')
             log.debug('恢复网络设置失败详情：%s', msg)
-            notice.error('无法恢复网络设置，请以管理员身份运行后重试。')
+            # ★ 按失败原因给不同提示：hosts 被手工改坏时再提权也没用，
+            #   否则用户会反复 UAC 而问题依旧。
+            if '手工检查' in msg:
+                notice.error('hosts 里有无法自动清理的残留标记，请手工检查 hosts 文件。')
+            else:
+                notice.error('无法恢复网络设置，请以管理员身份运行后重试。')
             return 1
     instance.cleanup_files()
 

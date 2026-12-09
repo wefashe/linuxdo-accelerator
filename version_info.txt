@@ -2,8 +2,8 @@
 # 打包时用 --version-file version_info.txt 引入。
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(0, 1, 1, 0),
-        prodvers=(0, 1, 1, 0),
+        filevers=(0, 1, 7, 0),
+        prodvers=(0, 1, 7, 0),
         mask=0x3F,
         flags=0x0,
         OS=0x40004,
@@ -22,12 +22,12 @@ VSVersionInfo(
                         # 太长会显示成一大串，几个进程并排时更难分辨。
                         # 简短明确即可，详细信息放在 ProductName / 注释里。
                         StringStruct('FileDescription', 'LinuxDo加速器'),
-                        StringStruct('FileVersion', '0.1.1'),
+                        StringStruct('FileVersion', '0.1.7'),
                         StringStruct('InternalName', 'LinuxDo加速器'),
                         StringStruct('OriginalFilename', 'LinuxDo加速器.exe'),
                         StringStruct('ProductName', 'LinuxDo 加速器'),
                         StringStruct('Comments', '本地 ECH 加速代理'),
-                        StringStruct('ProductVersion', '0.1.1'),
+                        StringStruct('ProductVersion', '0.1.7'),
                     ],
                 )
             ]

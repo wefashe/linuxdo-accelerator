@@ -399,7 +399,7 @@ class _FlushCloseFileHandler(logging.FileHandler):
     '''写一条就关文件的 handler。
 
     ★ 为什么需要它：父进程（tail 模式）只写 2~3 条决策日志，但如果像
-      普通 FileHandler 那样一直持有句柄，子进程到 2MB 轮转时 rename
+      普通 FileHandler 那样一直持有句柄，子进程到轮转阈值时 rename
       会被占用而失败，logging 随后**静默丢弃所有写入**（实测日志卡死）。
       每写完就关、下次写再开，句柄几乎一直是空闲的。
     ★ 为什么不用 handler.close()：它会把 handler 标记成 _closed，
@@ -431,7 +431,7 @@ class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
       os.rename() 就会抛 PermissionError。
       而 logging 的默认错误处理会把这次及**之后所有**写入静默丢弃
       —— 表现就是“日志毫无征兆地停掉”（本文件踩过）。
-    ★ 这里降级为「轮转失败也继续写原文件」：文件会超过 2MB，
+    ★ 这里降级为「轮转失败也继续写原文件」：文件会超过上限（LOG_MAX_BYTES），
       但日志不会丢。对排查工具来说，不丢比文件小重要。
     ★ 失败后 SKIP_ROLLOVER_SECONDS 内不再重试，否则每条日志都会
       去 rename 一次并抛一次异常。
@@ -612,8 +612,8 @@ def configure_logging(
         fh.setLevel(logging.DEBUG)
         root.addHandler(fh)
         log.debug(
-            '[config] 文件日志已就绪（路径=%s 级别=DEBUG 单文件2MB 保留3份）',
-            _log_path,
+            '[config] 文件日志已就绪（路径=%s 级别=DEBUG 单文件%.1fMB 保留%d份）',
+            _log_path, LOG_MAX_BYTES / 1024 / 1024, LOG_BACKUP_COUNT,
         )
         # ★ 控制台 handler 的级别只能到这里才能记:之前打的话，
         #   文件 handler 还没装，而控制台 handler 自己是 INFO，DEBUG 会被过滤，
@@ -746,8 +746,9 @@ class Config:
     #    → 走 ECH 加密隧道（伪装 SNI）
     # ② GitHub 系：没有 ECH（托管在 Fastly），但实测**只被 DNS 污染，
     #    SNI 没被封**，所以只需先用 DoH 拿到真实 IP，再用明文 SNI 直连。
-    # ③ raw.githubusercontent.com：既无 ECH、SNI 又被封，直连必失败，
-    #    所以在转发前把 URL 重写到 jsDelivr 镜像（见 proxy._rewrite_mirror）。
+    # ③ raw.githubusercontent.com：既无 ECH；实测**明文 SNI 能握手、也能拿 200**，
+    #    真正的问题是吞吐（直连约 90KB/s，镜像约 443KB/s），所以默认镜像优先、
+    #    直连兜底（见 proxy._rewrite_mirror；开关是 raw_direct_first）。
     #
     # 注意：githubusercontent.com / githubassets.com 只覆盖父域本身，
     # 它们常见的子域（avatars / objects / camo 等）必须单独列出才生效。
